@@ -5,11 +5,9 @@ local BR = ns
 -- ============================================================================
 -- BUFF PAGE SECTION: Expiration (subsection of Visibility)
 -- ============================================================================
--- Per-category expiration threshold. It uses the standard per-key fallback: the
--- category value if set, else the global default, independent of the
--- useCustomAppearance toggle. The group holds one control, so its Override sits
--- on the same row: on = a category value materialized from the current
--- effective value, off = nil (follow Defaults).
+-- The expiration threshold inherits on its own: the category value if set, else the
+-- global default, independent of useCustomAppearance. Its Override sits on the same row.
+-- On copies the current effective value into the category, and off stores nil.
 
 local L = BR.L
 local Components = BR.Components
@@ -46,7 +44,7 @@ local function Build(ctx, layout)
         label = L["Options.ExpirationWarning"],
         min = 0,
         max = 45,
-        step = 5,
+        step = 1,
         formatValue = function(val)
             return val == 0 and L["Options.Off"] or (val .. " " .. L["Options.Min"])
         end,

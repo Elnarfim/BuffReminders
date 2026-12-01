@@ -12,6 +12,7 @@ local BR = ns
 -- ============================================================================
 
 ---@alias CategoryName "raid"|"presence"|"targeted"|"self"|"pet"|"consumable"|"utility"|"custom"|"loadout"
+---@alias GroupBuffCategory "raid"|"presence"|"targeted"
 
 ---@class CategoryPosition
 ---@field point string
@@ -31,6 +32,8 @@ local BR = ns
 ---@field normal? boolean
 ---@field heroic? boolean
 ---@field mythic? boolean
+---@field raid40? boolean
+---@field raid20? boolean
 
 ---@class ScenarioDifficulty
 ---@field delves? boolean
@@ -58,11 +61,150 @@ local BR = ns
 ---@class BuffRemindersDB
 ---@field dbVersion? integer
 
--- Component factory table (populated by Components.lua)
 BR.Components = {}
 
--- Components built with a get or enabled callback register here automatically.
+-- A component built with a get or enabled callback registers here.
 BR.RefreshableComponents = {}
+
+-- ============================================================================
+-- CLIENT
+-- ============================================================================
+
+---@enum ClientType
+BR.ClientType = {
+    Retail = "retail",
+    Forever = "forever",
+}
+
+---@type ClientType
+BR.CLIENT = WOW_PROJECT_ID == WOW_PROJECT_CAMELOT and BR.ClientType.Forever or BR.ClientType.Retail
+
+---Marks "no value" in BR.ByClient. A nil field drops out of the table, so the type check cannot see it.
+BR.NONE = {}
+
+-- Fields must not accept nil: LuaLS treats a nil-able field as optional and skips the missing-field check.
+---@class ClientValues
+---@field retail boolean|number|string|table|function
+---@field forever boolean|number|string|table|function
+
+---The value of the running client, or nil for BR.NONE.
+---Each call builds a table, so resolve at load time, not in the refresh path.
+---@param values ClientValues
+---@return any
+function BR.ByClient(values)
+    local value = values[BR.CLIENT]
+    if value == BR.NONE then
+        return nil
+    end
+    return value
+end
+
+-- Stance key for "no stance" (stance bar form 0) in the allowed-stances sets of BR.BuffData.stanceRules.
+BR.NO_STANCE = 0
+
+BR.SHADOWFORM_SPELL_ID = BR.ByClient({ retail = 232698, forever = 15473 })
+
+-- Icon of the eating channel aura, the same for all food types.
+BR.EATING_AURA_ICON = BR.ByClient({ retail = 133950, forever = 134062 })
+
+---@type ReadyCheckMode
+BR.SOULSTONE_DEFAULT_VISIBILITY = BR.ByClient({ retail = "readyCheck", forever = "readyCheckSolo" })
+
+-- Each function reads a user setting into the value of a gate field of a buff definition.
+BR.BuffGateSettings = {}
+
+---@return ReadyCheckMode
+function BR.BuffGateSettings.SoulstoneReadyCheck()
+    local defaults = BR.profile.defaults
+    return defaults and defaults.soulstoneVisibility or BR.SOULSTONE_DEFAULT_VISIBILITY
+end
+
+---@return ReadyCheckMode
+function BR.BuffGateSettings.HealthstoneReadyCheck()
+    local defaults = BR.profile.defaults
+    local mode = defaults and defaults.healthstoneVisibility or "readyCheck"
+    return (mode == "readyCheck" or mode == "casterOnly") and mode or "always"
+end
+
+---@return CombatVisibility?
+function BR.BuffGateSettings.RepairCombat()
+    local defaults = BR.profile.defaults
+    return defaults and defaults.repairHideInCombat ~= false and "hideInCombat" or nil
+end
+
+---@return CombatVisibility?
+function BR.BuffGateSettings.PetPassiveCombat()
+    return BR.profile.petPassiveOnlyInCombat and "onlyInCombat" or nil
+end
+
+BR.Client = {}
+
+---The player's specialization, or nil on WoW Forever and before the spec loads.
+---@return number? specID
+---@return number? specIndex
+function BR.Client.GetSpecID()
+    if BR.CLIENT == BR.ClientType.Forever then
+        return nil
+    end
+    local specIndex = GetSpecialization()
+    if not specIndex then
+        return nil
+    end
+    return GetSpecializationInfo(specIndex), specIndex
+end
+
+---The specializations of the player class, in spec index order. Empty on WoW Forever.
+---@return { index: number, name: string }[]
+function BR.Client.ListPlayerSpecs()
+    local specs = {}
+    if BR.CLIENT == BR.ClientType.Forever then
+        return specs
+    end
+    for i = 1, GetNumSpecializations() do
+        local _, name = GetSpecializationInfo(i)
+        if name then
+            specs[#specs + 1] = { index = i, name = name }
+        end
+    end
+    return specs
+end
+
+---The specializations of a class, in spec index order. Empty on WoW Forever.
+---@param classID number
+---@return { specID: number, name: string }[]
+function BR.Client.ListClassSpecs(classID)
+    local specs = {}
+    if BR.CLIENT == BR.ClientType.Forever then
+        return specs
+    end
+    for i = 1, 4 do
+        local specID, name = GetSpecializationInfoForClassID(classID, i)
+        if specID then
+            specs[#specs + 1] = { specID = specID, name = name }
+        end
+    end
+    return specs
+end
+
+local IsEventValid = C_EventUtils and C_EventUtils.IsEventValid
+
+---Register the event on the frame if the client defines it. RegisterEvent throws on an event
+---that the client lacks. With units, the registration is a unit event.
+---@param frame table
+---@param event string
+---@param ... string Units
+---@return boolean registered
+function BR.Client.RegisterEvent(frame, event, ...)
+    if IsEventValid and not IsEventValid(event) then
+        return false
+    end
+    if select("#", ...) > 0 then
+        frame:RegisterUnitEvent(event, ...)
+    else
+        frame:RegisterEvent(event)
+    end
+    return true
+end
 
 -- ============================================================================
 -- SHARED CONSTANTS
@@ -70,12 +212,13 @@ BR.RefreshableComponents = {}
 
 BR.TEXCOORD_INSET = 0.08
 BR.DEFAULT_BORDER_SIZE = 2
-BR.DEFAULT_ICON_ZOOM = 0 -- percentage; base crop (TEXCOORD_INSET) is always applied separately
+BR.DEFAULT_ICON_ZOOM = 0 -- percent, applied on top of the TEXCOORD_INSET crop
 
--- Screen pixels per authored unit at 100% zoom: the options panel renders
--- larger than the numbers its constants use.
+-- Screen pixels per authored unit at 100% zoom. The options panel renders larger than its constants.
 BR.PANEL_DENSITY = 1.2
 BR.PANEL_ZOOM = { MIN = 80, MAX = 150, STEP = 10, DEFAULT = 100 }
+
+BR.DISCORD_URL = "https://discord.gg/qezQ2hXJJ7"
 
 BR.Colors = {
     Border = { 0.27, 0.27, 0.32, 1 },
@@ -86,18 +229,16 @@ BR.Colors = {
 -- ============================================================================
 -- SECRET-SAFE READS
 -- ============================================================================
--- WoW tags combat data (auras, unit identity, stats) as "secret" values: a
--- secret is truthy but throws on compare / arithmetic / ipairs / # / indexing a
--- table with it. These read helpers use issecretvalue to turn "would throw" into
--- "reads as nil / empty". They fail closed: a secret reads as absent.
--- A caller that must fail OPEN checks issecretvalue itself instead.
+-- WoW tags combat data (auras, unit identity, stats) as secret values. A secret is
+-- truthy, but a compare, arithmetic, ipairs, # or a table index with it throws.
+-- These helpers fail closed: a secret reads as absent. A caller that must fail
+-- open calls issecretvalue itself.
 
 local issecretvalue = issecretvalue
 local EMPTY_LIST = {}
 
----Return v when it is a plain (non-secret) value, else nil. Use before any
----compare / arithmetic / table-index-by-key on combat data (aura fields, unit
----identity returns like UnitIsUnit / UnitCreatureFamily, stat APIs, ...).
+---Return v when it is not secret, else nil. Call it before a compare, arithmetic or
+---table index on combat data: aura fields, unit identity returns and stat returns.
 ---@param v any
 ---@return any
 local function Plain(v)
@@ -107,9 +248,8 @@ local function Plain(v)
     return v
 end
 
----Return a UNIT_AURA list field (addedAuras, removedAuraInstanceIDs, ...) as a
----real iterable, or a shared empty list when the container itself is a secret
----value - truthy, but ipairs/# would throw on it. Never mutate the result.
+---Return a UNIT_AURA list field as an iterable list, or a shared empty list when the
+---container itself is secret. Callers must not change the result.
 ---@param container any
 ---@return table
 local function AuraList(container)
@@ -119,9 +259,8 @@ local function AuraList(container)
     return container
 end
 
----Read a field off an aura entry, returning nil if the entry OR the field is a
----secret value (the two-level guard: the entry can be secret, or the entry can
----be a plain table holding a secret field).
+---Read a field of an aura entry, or nil when the entry or the field is secret.
+---A plain entry can hold a secret field.
 ---@param aura any
 ---@param key string
 ---@return any
@@ -132,15 +271,10 @@ local function AuraField(aura, key)
     return Plain(aura[key])
 end
 
--- Aura ENUMERATION APIs (GetAuraDataByIndex / GetAuraDataByAuraInstanceID) THROW -
--- they do not merely return a secret - in restricted contexts (combat, and M+ even
--- out of combat). The call raises before it returns, so issecretvalue has no value
--- to inspect and pcall is the only guard. A throw means "cannot enumerate here":
--- callers treat nil as end-of-scan and fall back to GetUnitAuraBySpellID, which
--- stays whitelist-readable and does not throw.
+-- In a restricted context, the aura enumeration APIs throw instead of returning a
+-- secret, so pcall is the only guard. Callers treat nil as the end of the scan.
 
----Enumerate an aura by index; nil if the call throws (restricted context) or past
----the last aura.
+---Nil when the call throws or the index is past the last aura.
 ---@param unit string
 ---@param index integer
 ---@param filter string
@@ -153,8 +287,7 @@ local function AuraByIndex(unit, index, filter)
     return data
 end
 
----Look up an aura by instance ID; nil if the call throws (restricted context) or
----the instance is gone.
+---Nil when the call throws or the aura instance is gone.
 ---@param unit string
 ---@param instanceID number
 ---@return any
@@ -175,8 +308,7 @@ BR.Secret = {
 }
 
 ---The frame a stored anchor name points at, or nil when it cannot hold an anchor.
----A forbidden frame raises on every method call, so anchoring to one would throw
----on every login - and the name in the database can be anything the user typed.
+---The name is free user input, and a forbidden frame throws on every method call.
 ---@param name string? Global frame name
 ---@return table? frame
 function BR.ResolveAnchorFrame(name)
@@ -194,59 +326,59 @@ function BR.ResolveAnchorFrame(name)
 end
 
 -- ============================================================================
--- CALLBACK REGISTRY (Event System)
+-- CALLBACK REGISTRY
 -- ============================================================================
--- Pub/sub system for decoupled communication between modules.
--- Based on Blizzard's CallbackRegistryMixin pattern.
 
 local CallbackRegistry = CreateFromMixins(CallbackRegistryMixin)
 CallbackRegistry:OnLoad()
 CallbackRegistry:GenerateCallbackEvents({
-    "SettingChanged", -- Fired when any setting changes: (settingName, newValue, oldValue)
-    "DisplayRefresh", -- Fired when display needs full refresh
-    "VisualsRefresh", -- Fired when visual properties (size, zoom, border) change
-    "LayoutRefresh", -- Fired when layout needs recalculation (spacing, direction)
-    "FramesReparent", -- Fired when frames need reparenting (split category change)
-    "VisibilityRefresh", -- Fired when visibility toggles change (hide-when, show-only-in-group)
-    "ExternalsRefresh", -- Fired when the externals display needs reconfiguring
-    "CustomAnchorsChanged", -- Fired when the user's anchor-target list gains or loses a name
-    "ActiveConsumableChanged", -- Fired when the running consumable aura changes: (category, spellID)
-    "RenderRequested", -- A change needs a render: (urgent, reason?)
+    "SettingChanged", -- Any setting changed: (settingName, newValue, oldValue)
+    "ProfileChanged", -- The profile data was switched, copied, reset or imported
+    "CustomBuffsChanged", -- A custom buff entry was added, edited or deleted: (path)
+    "LoadoutRulesChanged", -- A loadout rule entry was added, edited or deleted: (path)
+    "BuffListsChanged", -- A user buff list was rebuilt: (list, key?)
+    "DisplayRefresh", -- A setting that the compute reads changed: compute, then render
+    "VisualsRefresh", -- A style setting changed: render the published state again, with no compute
+    "LayoutRefresh", -- A layout setting changed: render the published state again, with no compute
+    "FramesReparent", -- A split category changed
+    "VisibilityRefresh", -- A visibility toggle changed
+    "ExternalsRefresh", -- The externals display needs a new setup
+    "CustomAnchorsChanged", -- The anchor-target list of the user gained or lost a name
+    "ActiveConsumableChanged", -- The running consumable aura changed: (category, spellID)
+    "RenderRequested", -- A change needs a compute, then a render: (urgent, reason?)
+    "StateChanged", -- The reminder state or the hide reason was recomputed: (refreshMode)
+    "TestModeChanged", -- Test mode turned on or off: (enabled)
+    "FrameLockChanged", -- The global frame lock changed: (locked)
 })
 BR.CallbackRegistry = CallbackRegistry
 
 -- ============================================================================
--- CONFIG SYSTEM (Event-Driven Settings)
+-- CONFIG SYSTEM
 -- ============================================================================
--- Centralized settings management with automatic callback triggering.
--- UI components call Config.Set() and interested systems subscribe to changes.
---
--- Validation: Paths are validated against registered settings. Invalid paths
--- print a warning in debug mode to catch typos early.
+-- Config.Set stores a value and fires the refresh event of its path. In debug
+-- mode, a path that the registry below does not know prints a warning.
 
 BR.Config = {}
 
--- Debug mode: set to true to print warnings for invalid config paths
 BR.Config.DebugMode = false
 
 -- ============================================================================
 -- SETTINGS REGISTRY (Single Source of Truth)
 -- ============================================================================
--- All valid settings defined here with their refresh types.
--- This catches typos and documents the config structure.
+-- Each valid setting maps to its refresh event, or to false for no automatic refresh.
 
----@alias RefreshEvent "DisplayRefresh"|"VisualsRefresh"|"LayoutRefresh"|"FramesReparent"|"VisibilityRefresh"|"ExternalsRefresh"
+---@alias RefreshEvent "DisplayRefresh"|"VisualsRefresh"|"LayoutRefresh"|"FramesReparent"|"VisibilityRefresh"|"ExternalsRefresh"|"CustomBuffsChanged"|"LoadoutRulesChanged"
 
 -- Root-level settings (path = key directly)
 ---@type table<string, RefreshEvent|false>
 local RootSettings = {
     position = false, -- Table with x, y
-    buffTrackingMode = false, -- No auto-refresh, manually calls UpdateDisplay
+    buffTrackingMode = "VisibilityRefresh",
     outsideInstancesMode = "DisplayRefresh",
     combatMode = "DisplayRefresh",
     levelingMode = "DisplayRefresh",
     showMissingCountOnly = "DisplayRefresh",
-    -- Visibility toggles (routed through Config.Set -> VisibilityRefresh)
+    -- Visibility toggles
     hideInCombat = "VisibilityRefresh",
     hideExpiringInCombat = "VisibilityRefresh",
     showOnlyInGroup = "VisibilityRefresh",
@@ -258,8 +390,8 @@ local RootSettings = {
     petPassiveOnlyInCombat = "VisibilityRefresh",
     bronzeHideInCombat = "VisibilityRefresh",
     druidIgnoreTravelForm = "DisplayRefresh", -- recompute wrong-form state, then render
-    requestBuffInChat = false, -- No auto-refresh, handled manually
-    chatRequestCooldown = false, -- No auto-refresh, read live in PostClick + SyncSecureButtons
+    requestBuffInChat = "DisplayRefresh", -- A request reminder shows only while requests are on
+    chatRequestCooldown = false, -- Read live
 }
 
 -- Per-category settings (path = categorySettings.{category}.{key})
@@ -270,27 +402,27 @@ local CategorySettingKeys = {
     iconWidth = "VisualsRefresh",
     iconZoom = "VisualsRefresh",
     borderSize = "VisualsRefresh",
-    textSize = "VisualsRefresh",
+    countTextSize = "VisualsRefresh",
+    missingTextSize = "VisualsRefresh",
     iconAlpha = "VisualsRefresh",
     textAlpha = "VisualsRefresh",
     textColor = "VisualsRefresh",
-    showExpirationGlow = "DisplayRefresh",
+    showExpirationGlow = "VisualsRefresh",
     expirationThreshold = "DisplayRefresh",
     spacing = "LayoutRefresh",
     layoutDirection = "LayoutRefresh",
-    subIconSide = "LayoutRefresh",
     anchorFrame = "LayoutRefresh",
     anchorPoint = "LayoutRefresh",
     -- Layout
     priority = "LayoutRefresh",
     -- Behavior
     showBuffReminder = "VisualsRefresh",
-    buffTextSize = "VisualsRefresh",
     showText = "VisualsRefresh",
-    showBuffTooltips = "VisualsRefresh", -- Toggles hover capture vs click-through
+    showDescriptionTooltips = "VisualsRefresh", -- Toggles hover capture vs click-through
     -- Toggles
     useCustomAppearance = "VisualsRefresh",
     useCustomGlow = "VisualsRefresh",
+    useCustomInteraction = "VisualsRefresh", -- The options call UpdateActionButtons for the click overlays
     -- Per-category glow style overrides (expiring)
     glowType = "VisualsRefresh",
     glowColor = "VisualsRefresh",
@@ -308,7 +440,7 @@ local CategorySettingKeys = {
     glowXOffset = "VisualsRefresh",
     glowYOffset = "VisualsRefresh",
     -- Per-category missing glow
-    showMissingGlow = "DisplayRefresh",
+    showMissingGlow = "VisualsRefresh",
     missingGlowType = "VisualsRefresh",
     missingGlowColor = "VisualsRefresh",
     missingGlowSize = "VisualsRefresh",
@@ -339,20 +471,29 @@ local DefaultSettingKeys = {
     iconWidth = "VisualsRefresh",
     iconZoom = "VisualsRefresh",
     borderSize = "VisualsRefresh",
-    textSize = "VisualsRefresh",
+    iconStyle = "VisualsRefresh",
+    countTextSize = "VisualsRefresh",
+    missingTextSize = "VisualsRefresh",
+    captionTextSize = "VisualsRefresh",
     iconAlpha = "VisualsRefresh",
     textAlpha = "VisualsRefresh",
     textColor = "VisualsRefresh",
     spacing = "LayoutRefresh",
     growDirection = "LayoutRefresh",
-    -- Behavior (glow is global-only, lives under defaults)
-    showExpirationGlow = "DisplayRefresh",
+    -- Behavior
+    showExpirationGlow = "VisualsRefresh",
     expirationThreshold = "DisplayRefresh",
+    expirationShare = "DisplayRefresh",
+    countdownStyle = "VisualsRefresh",
+    roundMinutesUp = "VisualsRefresh",
+    showDescriptionTooltips = "VisualsRefresh", -- Toggles hover capture vs click-through
+    clickable = false, -- The options call UpdateActionButtons for the click overlays
+    clickableHighlight = false, -- The options call UpdateActionButtons for the click overlays
     preKeyThreshold = "DisplayRefresh",
     glowType = "VisualsRefresh",
     glowColor = "VisualsRefresh",
     glowSize = "VisualsRefresh",
-    -- Advanced glow params (global-only, expiring)
+    -- Expiring glow
     glowPixelLines = "VisualsRefresh",
     glowPixelFrequency = "VisualsRefresh",
     glowPixelLength = "VisualsRefresh",
@@ -365,8 +506,8 @@ local DefaultSettingKeys = {
     glowProcUseCustomColor = "VisualsRefresh",
     glowXOffset = "VisualsRefresh",
     glowYOffset = "VisualsRefresh",
-    -- Missing glow (global-only)
-    showMissingGlow = "DisplayRefresh",
+    -- Missing glow
+    showMissingGlow = "VisualsRefresh",
     missingGlowType = "VisualsRefresh",
     missingGlowColor = "VisualsRefresh",
     missingGlowSize = "VisualsRefresh",
@@ -394,32 +535,64 @@ local DefaultSettingKeys = {
     healthstoneThreshold = "DisplayRefresh",
     repairThreshold = "DisplayRefresh",
     repairHideInCombat = "VisibilityRefresh",
+    reagentRestedOnly = "DisplayRefresh",
+    reagentDropWarning = "DisplayRefresh",
+    campLightFire = "DisplayRefresh",
+    ammoThresholdStacks = "DisplayRefresh",
+    ammoThresholdShots = "DisplayRefresh",
+    groupCastMin = false, -- read at click time
+    driveByAllowPvP = "DisplayRefresh",
+    driveByGreeting = false, -- read when a drive-by cast succeeds
+    driveByWhisper = false,
+    driveByEmote = false,
+    driveByEmoteText = false,
     soulstoneVisibility = "DisplayRefresh",
     soulstoneHideCooldown = "DisplayRefresh",
-    soulstonePinnedTarget = false, -- nil when unset (no Defaults entry); macro rebuilds on PreClick
+    soulstonePinnedTarget = "DisplayRefresh", -- nil when unset (no Defaults entry)
 
     -- Consumable display mode
     consumableDisplayMode = "DisplayRefresh",
     consumableBadgeOnSubIcons = "DisplayRefresh",
-    consumableTextScale = "VisualsRefresh",
+    itemTextSize = "VisualsRefresh",
     hideConsumableLabels = "VisualsRefresh",
-    showConsumableTooltips = false, -- No refresh needed, read at tooltip time
-    rightClickSnooze = "DisplayRefresh", -- Re-wires the consumable buttons' type2 attribute
+    tooltipModifier = false, -- Read at hover time
+    rightClickMenu = "DisplayRefresh", -- Re-wires the type2 attribute of the click overlays
+    subIconReveal = "DisplayRefresh",
+    subIconSide = "LayoutRefresh",
     hideLegacyConsumables = "DisplayRefresh",
     preferReusableRunes = "DisplayRefresh",
-    feastAtPlayer = "DisplayRefresh",
+    placeAtPlayer = "DisplayRefresh",
     -- Pet display mode
     petDisplayMode = "DisplayRefresh",
     petLabels = "DisplayRefresh",
-    petLabelScale = "DisplayRefresh",
+    petLabelSize = "DisplayRefresh",
     petSpecIconOnHover = "DisplayRefresh",
     useFelDomination = "DisplayRefresh",
     warlockWrongDemon = "DisplayRefresh",
-    -- Font (global-only, lives under defaults)
+    paladinBlessingScope = "DisplayRefresh",
+    paladinBlessingsByClass = "DisplayRefresh",
+    paladinAuraOrder = "DisplayRefresh",
+    thornsRequest = "DisplayRefresh",
+    battleShoutWithoutRage = "DisplayRefresh",
+    battleShoutSeconds = "DisplayRefresh",
+    righteousFuryShow = "DisplayRefresh",
+    -- Font, global only
     fontFace = "VisualsRefresh",
     textOutline = "VisualsRefresh",
     slugOutline = "VisualsRefresh",
     position = false, -- No auto-refresh, saved directly by movers
+}
+
+-- Choice grids (path = defaults.{grid}.{row}.{choice})
+local ContentGridKeys = {
+    warlockDemons = true,
+    warlockSacrificeDemons = true,
+    warlockStones = true,
+    mageArmors = true,
+    warriorStances = true,
+    druidForms = true,
+    shamanImbues = true,
+    trackingSpells = true,
 }
 
 -- Canonical buff category list. The order is the display stacking order.
@@ -427,14 +600,11 @@ local DefaultSettingKeys = {
 -- only this edit.
 BR.CATEGORY_ORDER = { "raid", "presence", "targeted", "self", "pet", "consumable", "utility", "custom", "loadout" }
 
--- Virtual categories: user-defined entries that live in db.customBuffs /
--- db.loadoutReminders rather than BR.BUFF_TABLES. Consumers that walk only the
--- built-in buff tables (chat requests, static-buff iteration) skip these.
+-- A virtual category holds user entries from db.customBuffs or db.loadoutReminders,
+-- not from BR.BuffData.buffTables.
 BR.VIRTUAL_CATEGORIES = { custom = true, loadout = true }
 
--- Built-in (non-virtual) categories that have entries in BR.BUFF_TABLES, in
--- display order. Derived from BR.CATEGORY_ORDER minus the virtual categories so
--- there is still exactly one ordered list to maintain.
+-- The categories with entries in BR.BuffData.buffTables, in display order.
 BR.STATIC_CATEGORIES = {}
 for _, cat in ipairs(BR.CATEGORY_ORDER) do
     if not BR.VIRTUAL_CATEGORIES[cat] then
@@ -442,29 +612,42 @@ for _, cat in ipairs(BR.CATEGORY_ORDER) do
     end
 end
 
--- Valid category names for config paths (categorySettings.<category>.<key>).
--- Derived from BR.CATEGORY_ORDER plus "main", the shared/global frame whose
--- settings live under categorySettings.main but which is not a buff category.
+---A category with nothing to show on this client stays out of the options UI and the movers.
+---Loadout reads as unavailable until the loadout module loads.
+---@param category string
+---@return boolean
+function BR.IsCategoryAvailable(category)
+    if category == "custom" then
+        return true
+    end
+    if category == "loadout" then
+        return BR.Loadouts ~= nil
+    end
+    local buffs = BR.BuffData and BR.BuffData.buffTables[category]
+    return buffs ~= nil and buffs[1] ~= nil
+end
+
+-- "main" is the shared frame. It has categorySettings but is not a buff category.
 local ValidCategories = { main = true }
 for _, cat in ipairs(BR.CATEGORY_ORDER) do
     ValidCategories[cat] = true
 end
 
--- Dynamic tables (path = {root}.{anyKey})
--- These allow any second-level key (buff names, visibility contexts, etc.)
+-- Roots that accept any second-level key: path = {root}.{anyKey}
 ---@type table<string, RefreshEvent|false>
 local DynamicRoots = {
     enabledBuffs = "DisplayRefresh",
     categoryVisibility = "DisplayRefresh",
     readyCheckOnlyOverrides = "DisplayRefresh",
     detachedIcons = "FramesReparent",
-    loadoutReminders = "DisplayRefresh",
+    loadoutReminders = "LoadoutRulesChanged",
+    customBuffs = "CustomBuffsChanged",
+    groupCast = false,
     -- One event for the whole subtree: AuraButton styling is creation-window-only,
     -- so every externals change takes the same reconfigure-or-defer path.
     externals = "ExternalsRefresh",
 }
 
----Check if a config path is valid
 ---@param segments string[] Path segments
 ---@return boolean isValid
 ---@return RefreshEvent|false|nil refreshType
@@ -475,22 +658,19 @@ local function ValidatePath(segments)
 
     local root = segments[1]
 
-    -- Check root-level settings (false = valid but no refresh event)
     if RootSettings[root] ~= nil then
         if #segments == 1 then
             return true, RootSettings[root]
         end
-        -- position.x, position.y are valid
         if root == "position" and #segments == 2 then
             return true, nil
         end
         return false, nil
     end
 
-    -- Check defaults.{setting}
     if root == "defaults" then
         if #segments == 1 then
-            return true, nil -- Just "defaults" is valid
+            return true, nil
         end
         if #segments == 2 then
             local setting = segments[2]
@@ -503,32 +683,38 @@ local function ValidatePath(segments)
         if segments[2] == "textPositions" and #segments == 4 then
             return true, "VisualsRefresh"
         end
-        -- defaults.textSizes.<item>; nil clears the override
+        -- defaults.textSizes.<item>. A nil value clears the override.
         if segments[2] == "textSizes" and #segments == 3 then
             return true, "VisualsRefresh"
         end
-        -- defaults.warlockDemons.<world|dungeon|raid|pvp>.<demon>
-        if segments[2] == "warlockDemons" and #segments == 4 then
+        -- defaults.reagentThresholds.<reagent>. A nil value restores the reagent default.
+        if segments[2] == "reagentThresholds" and #segments == 3 then
+            return true, "DisplayRefresh"
+        end
+        -- defaults.petLabelClasses.<class>. A nil value shows the label.
+        if segments[2] == "petLabelClasses" and #segments == 3 then
+            return true, "DisplayRefresh"
+        end
+        -- defaults.<grid>.<row>.<choice>
+        if ContentGridKeys[segments[2]] and #segments == 4 then
             return true, "DisplayRefresh"
         end
         return false, nil
     end
 
-    -- Check categorySettings.{category}.{setting}
     if root == "categorySettings" then
         if #segments < 2 then
-            return true, nil -- Just "categorySettings" is valid (for iteration)
+            return true, nil
         end
         local category = segments[2]
         if not ValidCategories[category] then
             return false, nil
         end
         if #segments == 2 then
-            return true, nil -- Just "categorySettings.main" is valid
+            return true, nil
         end
         if #segments == 3 then
             local setting = segments[3]
-            -- Check if it's a known category setting key (false = valid but no refresh)
             if CategorySettingKeys[setting] ~= nil then
                 return true, CategorySettingKeys[setting]
             end
@@ -537,15 +723,13 @@ local function ValidatePath(segments)
         return false, nil
     end
 
-    if DynamicRoots[root] then
-        -- Any subpath is valid for dynamic roots
+    if DynamicRoots[root] ~= nil then
         return true, DynamicRoots[root]
     end
 
     return false, nil
 end
 
----Check if a config path is valid and get its refresh type
 ---@param path string Dot-separated path
 ---@return boolean isValid
 ---@return RefreshEvent|false|nil refreshType
@@ -557,7 +741,6 @@ function BR.Config.IsValidPath(path)
     return ValidatePath(segments)
 end
 
----Set a config value and trigger appropriate callbacks
 ---@param path string Dot-separated path like "categorySettings.main.iconSize" or "enabledBuffs.intellect"
 ---@param value any The new value
 function BR.Config.Set(path, value)
@@ -581,12 +764,8 @@ function BR.Config.Set(path, value)
         print("|cff00ccffBuffReminders:|r Invalid config path: " .. path)
     end
 
-    -- Level 1 reads through the BR.profile proxy metatable: the proxy is an empty
-    -- shell, so rawget always misses and __newindex then overwrites real data.
-    --
-    -- Levels 2+ use rawget. The metatable on db.defaults falls back to the shared
-    -- code-defaults table, and a plain index walks into it and mutates it. A write
-    -- must always land in the saved table of the user.
+    -- Level 1 must index the BR.profile proxy: the proxy is an empty table, so
+    -- rawget always misses and __newindex then overwrites real data.
     local parent = db
     for i = 1, #segments - 1 do
         local key = segments[i]
@@ -614,7 +793,6 @@ function BR.Config.Set(path, value)
     end
 end
 
----Get a config value
 ---@param path string Dot-separated path like "main.iconSize"
 ---@param default? any Default value if not found
 ---@return any
@@ -638,7 +816,7 @@ function BR.Config.Get(path, default)
     return current
 end
 
----Set multiple config values at once (batched, single refresh)
+---Each refresh event fires once for the whole batch.
 ---@param changes table<string, any> Map of path -> value
 function BR.Config.SetMulti(changes)
     local db = BR.profile
@@ -649,7 +827,6 @@ function BR.Config.SetMulti(changes)
     local refreshTypes = {}
 
     for path, value in pairs(changes) do
-        -- Parse and set each value
         local segments = {}
         for segment in path:gmatch("[^.]+") do
             table.insert(segments, segment)
@@ -661,7 +838,7 @@ function BR.Config.SetMulti(changes)
                 print("|cff00ccffBuffReminders:|r Invalid config path: " .. path)
             end
 
-            -- See BR.Config.Set for why level 1 uses __index and levels 2+ use rawget.
+            -- See BR.Config.Set for why level 1 indexes the proxy.
             local parent = db
             for i = 1, #segments - 1 do
                 local key = segments[i]
@@ -687,23 +864,58 @@ function BR.Config.SetMulti(changes)
         end
     end
 
-    -- Fire each unique refresh type once
     for refreshType in pairs(refreshTypes) do
         CallbackRegistry:TriggerEvent(refreshType)
     end
 end
 
+---@param buff BuffDef
+---@return string
+function BR.Config.GetBuffSettingKey(buff)
+    return buff.groupId or buff.key
+end
+
+-- Opt-in buffs by setting key. Built on first read, because Core loads before the buff data.
+---@type table<string, boolean>|nil
+local defaultEnabledByKey = nil
+local function GetDefaultEnabledLookup()
+    local lookup = defaultEnabledByKey
+    if not lookup then
+        lookup = {}
+        for _, category in pairs(BR.BuffData.buffTables) do
+            for _, buff in ipairs(category) do
+                if buff.defaultEnabled == false then
+                    lookup[buff.groupId or buff.key] = false
+                end
+            end
+        end
+        defaultEnabledByKey = lookup
+    end
+    return lookup
+end
+
+---Whether a buff is enabled.
+---@param key string setting key (groupId or individual key)
+---@return boolean
+function BR.Config.IsBuffEnabled(key)
+    local stored = BR.profile.enabledBuffs[key]
+    if stored ~= nil then
+        return stored
+    end
+    return GetDefaultEnabledLookup()[key] ~= false
+end
+
 -- ============================================================================
 -- CATEGORY SETTING INHERITANCE
 -- ============================================================================
--- Categories can inherit appearance and behavior settings from defaults,
--- or use their own custom values when useCustomAppearance/useCustomBehavior is true.
+-- Each key group reads from defaults until the category turns on the override of the group.
 
--- Keys that are appearance-related (inherit from defaults when useCustomAppearance is false)
+-- Read from defaults while useCustomAppearance is false.
 local AppearanceKeys = {
     iconSize = true,
     iconWidth = true,
-    textSize = true,
+    countTextSize = true,
+    missingTextSize = true,
     iconAlpha = true,
     textAlpha = true,
     textColor = true,
@@ -711,14 +923,9 @@ local AppearanceKeys = {
     iconZoom = true,
     borderSize = true,
 }
--- NOTE: expirationThreshold is deliberately NOT an appearance key. It is a timing/behavior
--- setting and uses the standard per-key fallback (category value if set, else defaults),
--- independent of useCustomAppearance. Stale pre-2.5 values stored while the appearance
--- flag was off are cleaned up in Migrations.lua.
+-- expirationThreshold is not an appearance key: it falls back per key, whatever the override says.
 
--- Keys that are glow-related (inherit from defaults when useCustomGlow is false).
--- Includes the per-kind ENABLE flags: the Glow override owns both whether each
--- glow kind fires and how it looks, independent of the appearance override.
+-- Read from defaults while useCustomGlow is false. The override owns the enable flags too.
 local GlowKeys = {
     showExpirationGlow = true,
     showMissingGlow = true,
@@ -754,10 +961,16 @@ local GlowKeys = {
     missingGlowYOffset = true,
 }
 
----Get a category setting with inheritance from defaults
----@param category string Category name (raid, presence, etc.)
----@param key string Setting key (iconSize, showBuffReminder, etc.)
----@return any value The effective value for this setting
+-- Read from defaults while useCustomInteraction is false.
+local InteractionKeys = {
+    clickable = true,
+    clickableHighlight = true,
+    showDescriptionTooltips = true,
+}
+
+---@param category string
+---@param key string
+---@return any value The effective value, after inheritance from defaults
 function BR.Config.GetCategorySetting(category, key)
     local db = BR.profile
     if not db then
@@ -766,23 +979,17 @@ function BR.Config.GetCategorySetting(category, key)
 
     local catSettings = db.categorySettings and db.categorySettings[category]
     if not catSettings then
-        -- No category settings, fall back to defaults
         return db.defaults and db.defaults[key]
     end
 
-    -- Check if this key uses inheritance
     if AppearanceKeys[key] then
         if not catSettings.useCustomAppearance then
-            -- No custom appearance: always inherit from defaults
             return db.defaults and db.defaults[key]
         end
-        -- Custom appearance: independent from defaults (callers handle nil with their own defaults)
+        -- Under the override, a nil value does not inherit. Callers supply their own default.
         return catSettings[key]
     end
 
-    -- Glow keys: inherit from defaults unless useCustomGlow is true.
-    -- Independent of useCustomAppearance - glow and appearance are separate
-    -- override switches.
     if GlowKeys[key] then
         if not catSettings.useCustomGlow then
             return db.defaults and db.defaults[key]
@@ -790,7 +997,13 @@ function BR.Config.GetCategorySetting(category, key)
         return catSettings[key]
     end
 
-    -- Non-appearance keys: use category value if set, otherwise fall back to defaults
+    if InteractionKeys[key] then
+        if not catSettings.useCustomInteraction then
+            return db.defaults and db.defaults[key]
+        end
+        return catSettings[key]
+    end
+
     local value = catSettings[key]
     if value ~= nil then
         return value
@@ -798,7 +1011,6 @@ function BR.Config.GetCategorySetting(category, key)
     return db.defaults and db.defaults[key]
 end
 
----Check if a category has custom appearance enabled
 ---@param category string
 ---@return boolean
 function BR.Config.HasCustomAppearance(category)
@@ -809,7 +1021,6 @@ function BR.Config.HasCustomAppearance(category)
     return db.categorySettings[category].useCustomAppearance == true
 end
 
----Check if a category has custom glow enabled (independent of custom appearance)
 ---@param category string
 ---@return boolean
 function BR.Config.HasCustomGlow(category)
@@ -896,67 +1107,54 @@ end
 -- SHARED UI FACTORIES
 -- ============================================================================
 
----Create a draggable panel with standard backdrop
+-- Dialogs place their content relative to this title line. Restyle the line, but do not move it.
+local DIALOG_TITLE_LINE = 32
+
+---Create a draggable panel with the shell of the theme
 ---@param name string? Frame name (nil for anonymous)
 ---@param width number
 ---@param height number
----@param options? {bgColor?: table, borderColor?: table, strata?: string, level?: number, escClose?: boolean, dialog?: boolean}
+---@param options? {strata?: string, level?: number, escClose?: boolean, dialog?: boolean, header?: number, brackets?: boolean}
+---header: bottom of the header band. brackets: corner brackets.
 ---@return table
 function BR.CreatePanel(name, width, height, options)
     options = options or {}
     local isDialog = options.dialog
-    local bgColor = options.bgColor or (isDialog and { 0.098, 0.098, 0.118, 1 } or { 0.09, 0.09, 0.107, 0.97 })
-    local borderColor = options.borderColor or BR.Colors.Border
+    local shell = BR.Theme.shell
 
-    local panel = CreateFrame("Frame", name, UIParent, "BackdropTemplate")
+    local panel = CreateFrame("Frame", name, UIParent)
+    panel._br_optionsSurface = true
     panel:SetSize(width, height)
     panel:SetPoint("CENTER")
-    panel:SetBackdrop({
-        bgFile = "Interface\\Buttons\\WHITE8x8",
-        edgeFile = "Interface\\Buttons\\WHITE8x8",
-        edgeSize = 2,
-    })
-    panel:SetBackdropColor(unpack(bgColor))
-    panel:SetBackdropBorderColor(unpack(borderColor))
     panel:SetMovable(true)
     panel:EnableMouse(true)
     panel:RegisterForDrag("LeftButton")
     panel:SetScript("OnDragStart", panel.StartMoving)
     panel:SetScript("OnDragStop", panel.StopMovingOrSizing)
-    -- Dialogs default to FULLSCREEN_DIALOG so they always sit above the main
-    -- options panel (which is on DIALOG); plain panels stay on DIALOG.
+    -- A dialog sits on FULLSCREEN_DIALOG, above the options panel on DIALOG.
     panel:SetFrameStrata(options.strata or (isDialog and "FULLSCREEN_DIALOG" or "DIALOG"))
     if options.level then
         panel:SetFrameLevel(options.level)
     end
     if isDialog then
         -- Drop shadow: concentric rings, each darker than the last. The sublevels
-        -- stay below the backdrop of the panel, so the body color paints over the
-        -- inner overlap.
+        -- stay below the shell, so the shell paints over the inner overlap.
         local SHADOW_STEPS = 6
         for i = 1, SHADOW_STEPS do
-            local outset = SHADOW_STEPS - i + 1 -- 6,5,4,3,2,1 px out
-            local alpha = 0.04 + (i - 1) * 0.045 -- ~0.04 (outer) -> ~0.26 (inner)
+            local outset = SHADOW_STEPS - i + 1
+            local alpha = 0.04 + (i - 1) * 0.045
             local layer = panel:CreateTexture(nil, "BACKGROUND", nil, -9 + i)
             layer:SetPoint("TOPLEFT", -outset, outset)
             layer:SetPoint("BOTTOMRIGHT", outset, -outset)
             layer:SetColorTexture(0, 0, 0, alpha)
         end
 
-        -- Sits above the shadow and backdrop, below the title separator (BORDER 0+).
-        local body = panel:CreateTexture(nil, "BORDER", nil, -7)
-        body:SetPoint("TOPLEFT", 2, -2)
-        body:SetPoint("BOTTOMRIGHT", -2, 2)
-        body:SetColorTexture(1, 1, 1, 1)
-        body:SetGradient("VERTICAL", CreateColor(0.094, 0.094, 0.112, 1), CreateColor(0.130, 0.130, 0.152, 1))
-
-        -- The -32 offset is load-bearing: dialogs hardcode content positions
-        -- relative to this line. Restyle the line, but do not move it.
+        local inset = BR.AddShell(panel, shell.dialog, DIALOG_TITLE_LINE)
         local titleSep = panel:CreateTexture(nil, "BORDER", nil, 1)
-        titleSep:SetPoint("TOPLEFT", 2, -32)
-        titleSep:SetPoint("TOPRIGHT", -2, -32)
+        titleSep:SetPoint("TOPLEFT", inset, -DIALOG_TITLE_LINE)
+        titleSep:SetPoint("TOPRIGHT", -inset, -DIALOG_TITLE_LINE)
         titleSep:SetHeight(1)
-        titleSep:SetColorTexture(unpack(BR.Colors.Border))
+        BR.AddGroove(titleSep, BR.Theme.groove.dialog)
 
         -- ESC is handled through keyboard input, not UISpecialFrames: a registered
         -- frame closes together with the parent options panel.
@@ -978,13 +1176,18 @@ function BR.CreatePanel(name, width, height, options)
         end)
 
         BR.RegisterScaledDialog(panel)
-    elseif options.escClose and name then
-        tinsert(UISpecialFrames, name)
+    else
+        if options.escClose and name then
+            tinsert(UISpecialFrames, name)
+        end
+        BR.AddShell(panel, shell.panel, options.header)
+    end
+    if options.brackets then
+        BR.AddCornerBrackets(panel)
     end
     return panel
 end
 
----Create a section header with yellow text
 ---@param parent table
 ---@param text string
 ---@param x number
@@ -994,15 +1197,14 @@ end
 function BR.CreateSectionHeader(parent, text, x, y)
     local header = parent:CreateFontString(nil, "OVERLAY", "GameFontNormal")
     header:SetPoint("TOPLEFT", x, y)
-    header:SetText("|cffffcc00" .. text .. "|r")
+    header:SetText(BR.TITLE_COLOR_CODE .. text .. "|r")
     return header, y - 18
 end
 
 -- ============================================================================
--- CLASS SPEC OPTIONS (for custom buff spec filtering)
+-- CLASS SPEC OPTIONS
 -- ============================================================================
--- Built once at load time. Keyed by class token, each value is a dropdown
--- options table with { value, label } entries.
+-- Keyed by class token. Each value is a list of { value, label } dropdown options.
 
 local CLASS_IDS = {
     WARRIOR = 1,
@@ -1023,11 +1225,8 @@ local CLASS_IDS = {
 BR.CLASS_SPEC_OPTIONS = {}
 for token, classID in pairs(CLASS_IDS) do
     local specs = {}
-    for i = 1, 4 do
-        local specID, name = GetSpecializationInfoForClassID(classID, i)
-        if specID then
-            table.insert(specs, { value = specID, label = name })
-        end
+    for _, spec in ipairs(BR.Client.ListClassSpecs(classID)) do
+        table.insert(specs, { value = spec.specID, label = spec.name })
     end
     table.sort(specs, function(a, b)
         return a.label < b.label
@@ -1039,36 +1238,7 @@ for token, classID in pairs(CLASS_IDS) do
     BR.CLASS_SPEC_OPTIONS[token] = opts
 end
 
--- ============================================================================
--- SPELL NAME CACHE
--- ============================================================================
--- A spell name is immutable for a given spellID within a session. A miss stays
--- cached until a spell data event clears the misses.
-
-local spellNameCache = {}
-
----Get spell name with caching
----@param spellID number
----@return string?
-function BR.GetSpellName(spellID)
-    local name = spellNameCache[spellID]
-    if name == nil then
-        name = C_Spell.GetSpellName(spellID) or false
-        spellNameCache[spellID] = name
-    end
-    return name or nil
-end
-
----Drop the cached misses, so the next BR.GetSpellName reads the API again.
-function BR.ClearSpellNameMisses()
-    for spellID, name in pairs(spellNameCache) do
-        if name == false then
-            spellNameCache[spellID] = nil
-        end
-    end
-end
-
----Create a buff icon texture with standard formatting
+---A square icon texture with the TEXCOORD_INSET crop.
 ---@param parent table
 ---@param size number
 ---@param textureID? number|string
@@ -1083,8 +1253,8 @@ function BR.CreateBuffIcon(parent, size, textureID)
     return icon
 end
 
----Aspect-ratio-aware texcoord insets: when width ~= height, crop the longer
----texture axis more so the icon shows a centered slice instead of stretching.
+---Texcoord insets that crop the longer axis more, so a non-square icon shows a centered
+---slice of the texture and does not stretch it.
 ---@param inset number Base symmetric inset (edge crop + zoom)
 ---@param width number
 ---@param height number
@@ -1093,10 +1263,10 @@ end
 function BR.GetAspectCropInsets(inset, width, height)
     local aspectRatio = width / height
     if aspectRatio > 1 then
-        -- Wider than tall: crop top/bottom more
+        -- Wider than tall: crop the top and the bottom more.
         return inset, inset + (1 - 1 / aspectRatio) * (0.5 - inset)
     elseif aspectRatio < 1 then
-        -- Taller than wide: crop left/right more
+        -- Taller than wide: crop the left and the right side more.
         return inset + (1 - aspectRatio) * (0.5 - inset), inset
     end
     return inset, inset

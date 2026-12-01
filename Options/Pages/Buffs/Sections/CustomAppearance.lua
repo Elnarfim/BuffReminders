@@ -5,16 +5,10 @@ local BR = ns
 -- ============================================================================
 -- BUFF PAGE SECTIONS: Appearance and Glow
 -- ============================================================================
--- Two independently-overridable sections, each headed by an Override checkbox
--- with a live state label. While a section inherits, its controls stay VISIBLE
--- and show the live global default values: the labels dim, the values stay
--- readable, because they apply.
--- If Override goes on, the addon snapshots the current effective values into
--- the category, so the display does not jump. If Override goes off, the stored
--- values stay dormant for a later re-enable.
---
--- Appearance override = useCustomAppearance; Glow override = useCustomGlow.
--- The two flags are independent (Core.lua GetCategorySetting).
+-- Two sections with separate overrides: Appearance (useCustomAppearance) and Glow
+-- (useCustomGlow). If Override goes on, the addon copies the current effective values
+-- into the category, so the display does not jump. If Override goes off, the stored
+-- values stay for a later override.
 
 local L = BR.L
 local Components = BR.Components
@@ -33,7 +27,8 @@ local COMPONENT_GAP = BR.Options.Constants.COMPONENT_GAP
 local APPEARANCE_KEYS = {
     "iconSize",
     "iconWidth",
-    "textSize",
+    "countTextSize",
+    "missingTextSize",
     "spacing",
     "iconZoom",
     "borderSize",
@@ -172,7 +167,8 @@ local function BuildAppearance(ctx, layout)
 
     -- One label column for both groups: the grid measures its own labels, and the
     -- text row joins that column.
-    local textLabelWidth = Components.MeasureSharedLabelWidth({ L["Appearance.Text"] })
+    local textLabelWidth =
+        Components.MeasureSharedLabelWidth({ L["Appearance.CountSize"], L["Appearance.MissingSize"] })
 
     Helpers.LayoutSubsectionHeader(layout, parent, L["Options.Icons"])
     local appFrame = CreateFrame("Frame", nil, parent)
@@ -196,6 +192,8 @@ local function BuildAppearance(ctx, layout)
         disabledReason = L["DisabledReason.OverrideSection"],
         labelWidth = textLabelWidth,
         masqueCheck = IsMasqueActive,
+        borderBlocked = BR.IconStyle.UsesBlizzardArt,
+        borderBlockedReason = Helpers.IconStyleBorderReason,
     })
     appFrame:SetSize(480, catGrid.height)
     layout:Space(catGrid.height)
@@ -203,6 +201,7 @@ local function BuildAppearance(ctx, layout)
     Helpers.LayoutSubsectionHeader(layout, parent, L["Options.Text"])
     local catTextStyleHolder = Components.TextStyleRow(parent, catAccess, catGrid.labelWidth)
     layout:Add(catTextStyleHolder, nil, COMPONENT_GAP)
+    layout:Add(catTextStyleHolder.missingSize, nil, COMPONENT_GAP)
 end
 
 local function BuildGlow(ctx, layout)

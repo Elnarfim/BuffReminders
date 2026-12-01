@@ -13,13 +13,15 @@ You need these tools to run `make`:
 | [lua-language-server](https://github.com/LuaLS/lua-language-server) | Type checker                                                    |
 | [luac5.1](https://www.lua.org/versions.html#5.1)                    | Compiler. It finds the Lua 5.1 limits that the other tools miss |
 | [ripgrep](https://github.com/BurntSushi/ripgrep)                    | File search for the `compile` and `ascii-clean` steps           |
+| [curl](https://curl.se/)                                            | Download of the WoW API annotations for the type checker        |
 
 ```bash
 make          # typecheck, lint, compile, ascii-clean, format
 make check    # the same checks, but no file is changed
 ```
 
-Run `make` before you commit.
+Run `make` before you commit. The first run needs a network connection: it downloads the pinned
+[WoW API annotations](https://github.com/Ketho/vscode-wow-api) into `.ignored/wow-api/`.
 
 ## Commit messages
 
@@ -148,8 +150,9 @@ Components.Slider(parent, {
 
 ### SavedVariables compatibility
 
-`BuffRemindersDB` keeps the settings of a user between sessions. Data from every version that
-shipped is still in use. Every change must stay compatible with that data.
+`BuffRemindersDB` keeps the settings of a user between sessions. Data from every version at or
+above `MIN_DB_VERSION` (`Core/Settings/Migrations.lua`) is still in use. Every change must stay
+compatible with that data. At login, a profile below `MIN_DB_VERSION` resets to empty.
 
 CAUTION: Do not rename or remove a database key without a migration. A bad migration crashes
 the addon for real users at login.
@@ -161,8 +164,10 @@ Rules:
   user can predate the field.
 - Set a removed field to `nil` to erase the stale data.
 
-Migrations run in `ADDON_LOADED`, after `DeepCopyDefault(defaults, BuffRemindersDB)` fills in
-the missing keys. A migration must do three things:
+Migrations run in `ADDON_LOADED` on the raw saved profiles, before AceDB fills in the default
+keys. In a migration, a key with a default reads `nil`. Add a migration as a new numbered entry
+at the end of `Core/Settings/Migrations.lua`, then increase `DB_VERSION`. A migration must do three
+things:
 
 1. Make sure that the old shape is present.
 2. Transform the old shape into the new shape.
@@ -170,9 +175,9 @@ the missing keys. A migration must do three things:
 
 ```lua
 -- Example: rename "showCount" -> "countDisplay" (string enum)
-if type(db.showCount) == "boolean" then
-    db.countDisplay = db.showCount and "fraction" or "none"
-    db.showCount = nil
+if type(profile.showCount) == "boolean" then
+    profile.countDisplay = profile.showCount and "fraction" or "none"
+    profile.showCount = nil
 end
 ```
 

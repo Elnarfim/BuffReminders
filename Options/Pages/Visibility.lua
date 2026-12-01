@@ -5,19 +5,14 @@ local BR = ns
 -- ============================================================================
 -- VISIBILITY PAGE
 -- ============================================================================
--- "What do I see?" - the global gating rules for when the panel hides plus the
--- buff tracking mode that controls which auras count as missing. Per-category
--- content visibility (W/S/D/R) lives on each category's own tab (Categories
--- page), not here.
---
--- The Hide When list shows the showOnlyInGroup key as a "When alone" entry.
--- The key keeps its meaning: checked = show only in group = hide when alone.
+-- The global hide rules and the buff tracking mode, which decides the auras that count
+-- as missing. The content visibility of each category is on its Categories tab.
+-- The Hide When list shows the showOnlyInGroup key as a "When alone" entry. A checked
+-- key still means "show only in a group", that is, hide when alone.
 
 local L = BR.L
 local Components = BR.Components
 local Helpers = BR.Options.Helpers
-
-local UpdateDisplay = BR.Display.Update
 
 local LayoutSectionHeader = Helpers.LayoutSectionHeader
 local LayoutSectionNote = Helpers.LayoutSectionNote
@@ -30,7 +25,8 @@ local PAGE_TOP_PADDING = BR.Options.Constants.PAGE_TOP_PADDING
 
 -- One declarative row per HideWhen toggle. `default` is the value the getter
 -- returns when the key is unset. Some keys default on and some default off, so
--- each row carries its own value.
+-- each row carries its own value. `shown = false` leaves out a row that cannot
+-- apply on this client.
 local HIDE_WHEN_ROWS = {
     {
         key = "showOnlyInGroup",
@@ -52,7 +48,10 @@ local HIDE_WHEN_ROWS = {
         default = true,
         labelKey = "Options.HideWhen.Expiring",
         tooltipTitle = "Options.HideWhen.Expiring.Title",
-        tooltipDesc = "Options.HideWhen.Expiring.Desc",
+        tooltipDesc = BR.ByClient({
+            retail = "Options.HideWhen.Expiring.Desc",
+            forever = "Options.HideWhen.Expiring.Desc.Forever",
+        }),
         enabled = function()
             return BR.profile.hideInCombat ~= true
         end,
@@ -81,6 +80,7 @@ local HIDE_WHEN_ROWS = {
     },
     {
         key = "hideInLegacyInstances",
+        shown = BR.BuffData.instanceContent.legacyLoot,
         default = false,
         labelKey = "Options.HideWhen.Legacy",
         tooltipTitle = "Options.HideWhen.Legacy.Title",
@@ -102,26 +102,28 @@ local function BuildHideWhenSection(content, layout)
     LayoutSectionHeader(layout, content, L["Options.HideWhen"])
 
     for _, row in ipairs(HIDE_WHEN_ROWS) do
-        local baseSetter = MakeProfileSetter(row.key)
-        local onChange = row.extraOnChange
-                and function(checked)
-                    baseSetter(checked)
-                    row.extraOnChange()
-                end
-            or baseSetter
+        if row.shown ~= false then
+            local baseSetter = MakeProfileSetter(row.key)
+            local onChange = row.extraOnChange
+                    and function(checked)
+                        baseSetter(checked)
+                        row.extraOnChange()
+                    end
+                or baseSetter
 
-        local cfg = {
-            label = L[row.labelKey],
-            get = MakeProfileGetter(row.key, row.default),
-            onChange = onChange,
-            enabled = row.enabled,
-            disabledReason = row.disabledReason and L[row.disabledReason] or nil,
-        }
-        if row.tooltipTitle then
-            cfg.tooltip = { title = L[row.tooltipTitle], desc = L[row.tooltipDesc] }
+            local cfg = {
+                label = L[row.labelKey],
+                get = MakeProfileGetter(row.key, row.default),
+                onChange = onChange,
+                enabled = row.enabled,
+                disabledReason = row.disabledReason and L[row.disabledReason] or nil,
+            }
+            if row.tooltipTitle then
+                cfg.tooltip = { title = L[row.tooltipTitle], desc = L[row.tooltipDesc] }
+            end
+            local holder = Components.Checkbox(content, cfg)
+            layout:Add(holder, nil, COMPONENT_GAP)
         end
-        local holder = Components.Checkbox(content, cfg)
-        layout:Add(holder, nil, COMPONENT_GAP)
     end
 end
 
@@ -167,7 +169,6 @@ local function BuildTrackingSection(content, layout)
         },
         onChange = function(val)
             BR.Config.Set("buffTrackingMode", val)
-            UpdateDisplay()
             Components.RefreshAll()
         end,
     })

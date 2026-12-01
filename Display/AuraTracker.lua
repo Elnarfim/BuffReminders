@@ -2,30 +2,34 @@ local _, ns = ...
 ---@class BR
 local BR = ns
 
+if BR.CLIENT ~= BR.ClientType.Retail then
+    return
+end
+
 -- ============================================================================
 -- EXTERNALS
 -- ============================================================================
--- A present-based display: shows the defensives and buffs you RECEIVE (Power
--- Infusion, Bloodlust, Prescience, ...) while they are active. This is the inverse of
--- the reminder pipeline and shares nothing with State.lua - Blizzard's AuraContainer
--- does the filtering and rendering, so it works for auras the addon cannot read.
+-- A present-based display: it shows the defensives and buffs that the player
+-- RECEIVES, for example Power Infusion, Bloodlust and Prescience, while they are
+-- active. It shares nothing with Reminders.lua. Blizzard's AuraContainer filters and
+-- renders, so the display works for auras that the addon cannot read.
 --
--- The constraints this module is shaped around:
+-- The AuraContainer constraints:
 --
---   * Decoration is CREATION-WINDOW ONLY. The whole button subtree - the addon's
---     own textures included - becomes forbidden while auras are secret. So every
---     restyle is attempted, and on denial queued for the next restriction lift.
---   * Never read geometry off a button. Its dimensions come back as secret numbers
+--   * Decoration is CREATION-WINDOW ONLY. The whole button subtree, the addon's
+--     own textures included, becomes forbidden while auras are secret. So each
+--     restyle runs in a pcall, and a denied one waits for the next restriction lift.
+--   * Never read geometry off a button. Its dimensions come back as secret numbers,
 --     and any arithmetic on them throws. All sizes come from config.
 --   * Per-button state lives in a weak-keyed table here, never on the button.
---   * Groups cannot be removed (ClearAuraGroups is deliberately unexposed), so the
---     entry set is changed by reconfiguring the group's filters, never by rebuilding.
+--   * A group cannot be removed, because the client does not expose ClearAuraGroups.
+--     So a change of the entry set reconfigures the filters of the group.
 --     A live group does not re-parse the auras already on the player when its
 --     filters change, so every reconfigure runs inside a container Hide/Show pair.
 --   * The engine honors includeSpellIDs only while the player is assistable, and it
---     fails OPEN - a group asking for one spell then renders every buff. Vehicles,
---     cinematics and faction flips all drop assistability, so the display suppresses
---     itself for those windows instead of showing the wrong set.
+--     fails OPEN: a group that asks for one spell then renders every buff. Vehicles,
+--     cinematics and faction flips drop assistability, so the display hides itself
+--     for those windows.
 --
 -- One AuraGroup holds every enabled spell ID. Blizzard packs the visible buttons:
 -- with five buffs enabled and one active, the row shows one icon, not four gaps.
@@ -55,7 +59,7 @@ local GROUP_KEY = "externals"
 -- Key this display answers to in the shared mover coordinate popup. It is not a
 -- buff category, so it can never collide with one.
 local MOVER_KEY = "externals"
--- Blizzard allocates aura frames in batches of 10; this caps how many can be
+-- Blizzard allocates aura frames in batches of 10. This caps how many can be
 -- visible at once, not how many can be enabled.
 local MAX_FRAMES = 20
 -- Test mode cap: enough frames to judge spacing and growth direction, few enough
@@ -69,17 +73,16 @@ local anchorFrame, container
 local buttonRegions = setmetatable({}, { __mode = "k" })
 -- Set when a reconfigure or restyle was denied, so the lift watcher retries.
 local applyPending = false
--- Test mode previews through the REAL container: the spell-ID filter is dropped so
--- the player's current buffs render, capped low. Fake icons must emulate Blizzard's
--- packing, and button geometry is secret, so no emulation can be verified against
--- the real layout.
+-- Test mode previews through the REAL container with no spell-ID filter, so the
+-- current buffs of the player render, capped low. Fake icons cannot match the
+-- packing of Blizzard, because button geometry is secret.
 local testMode = false
 
----Union of every enabled entry's spell IDs.
+---Union of the spell IDs of every enabled entry.
 ---
 ---The second return is the ENTRY count, not the spell-ID count: it sizes the frame
----pool, and an entry can carry several IDs that are mutually exclusive in practice
----(one Bloodlust variant at a time), so IDs over-allocate.
+---pool, and the IDs of one entry are mutually exclusive in practice (one Bloodlust
+---variant at a time), so an ID count over-allocates.
 ---@return table<number, boolean> map
 ---@return number entryCount
 local function BuildSpellIDMap()
@@ -101,7 +104,7 @@ local function BuildSpellIDMap()
     return map, entryCount
 end
 
----Icon dimensions from config. iconWidth nil = square (same as iconSize).
+---Icon dimensions from config. A nil iconWidth gives a square icon.
 ---@return number width
 ---@return number height
 local function GetIconDimensions()
@@ -112,9 +115,9 @@ end
 ---A suffix-free countdown formatter, built once and handed to SetDurationText.
 ---
 ---Blizzard's DefaultAuraDurationFormatter is a SecondsFormatter, which always names
----its unit - its "abbreviation" setting only picks how ("13 Seconds" / "13 sec" /
----"13 s"), never nothing. A NumericRuleFormatter takes raw format strings instead,
----so this renders a bare number under a minute and m:ss above it.
+---its unit. Its "abbreviation" setting only picks the form ("13 Seconds", "13 sec",
+---"13 s"). A NumericRuleFormatter takes raw format strings, so this one renders a
+---bare number under a minute and m:ss above it.
 local function BuildDurationFormatter()
     local ok, formatter = pcall(function()
         local f = C_StringUtil.CreateNumericRuleFormatter()
@@ -142,7 +145,7 @@ end
 
 local durationFormatter
 
--- dx/dy point away from the icon and scale the border gap.
+-- dx/dy point away from the icon and scale the gap.
 local CASTER_NAME_SIDES = {
     TOP = { from = "BOTTOM", to = "TOP", justify = "CENTER", dx = 0, dy = 1 },
     BOTTOM = { from = "TOP", to = "BOTTOM", justify = "CENTER", dx = 0, dy = -1 },
@@ -163,46 +166,50 @@ local function StyleButton(button)
 
     button:SetSize(width, height)
 
-    -- Base crop hides texture edge artifacts; iconZoom adds on top, and the insets
-    -- are aspect-aware so non-square icons show a centered slice instead of
-    -- stretching. Blizzard's per-aura update only calls SetTexture, so this
+    -- The base crop hides texture edge artifacts, and iconZoom adds to it. The insets
+    -- follow the aspect, so a non-square icon shows a centered slice and does not
+    -- stretch. Blizzard's per-aura update only calls SetTexture, so the crop
     -- survives every icon swap.
     local inset = TEXCOORD_INSET + (Setting("iconZoom") or 0) / 100
-    local xInset, yInset = GetAspectCropInsets(inset, width, height)
+    local artWidth = math.max(1, width - 2 * borderSize)
+    local artHeight = math.max(1, height - 2 * borderSize)
+    local xInset, yInset = GetAspectCropInsets(inset, artWidth, artHeight)
     regions.icon:SetTexCoord(xInset, 1 - xInset, yInset, 1 - yInset)
     regions.icon:SetAlpha(Setting("iconAlpha") or 1)
 
-    -- Duration text: the addon places and fonts it, Blizzard writes it. The call
-    -- stores nothing on the region - per-button state on this subtree goes forbidden.
-    BR.DisplayFonts.Apply(regions.duration, Setting("durationSize") or 16)
+    -- The addon places and fonts the duration text, and Blizzard writes it. The call
+    -- stores nothing on the region, because per-button state on this subtree goes forbidden.
+    BR.DisplayFonts.ApplyPixels(regions.duration, Setting("durationSize") or 16)
 
     -- SetDrawSwipe, not Hide: Blizzard calls SetCooldown on this frame on every
     -- aura refresh, and that call re-shows the frame. Swipe drawing is persistent
-    -- cooldown style instead, which SetCooldown leaves alone. The frame must also
-    -- stay registered - it is the button's duration SOURCE, so unregistering it
-    -- takes the countdown text away with the swipe.
+    -- cooldown style, which SetCooldown leaves alone. The frame must also stay
+    -- registered: it is the button's duration SOURCE, so an unregister takes the
+    -- countdown text away with the swipe.
     if regions.cooldown.SetDrawSwipe then
         regions.cooldown:SetDrawSwipe(Setting("showSwipe") ~= false)
     end
 
-    -- Border protrudes past the button's bounds, same as the reminder icons.
-    -- Regions can extend outside a button; only their parentage is constrained.
+    -- The border lies inside the button, the same as on the reminder icons.
+    regions.icon:ClearAllPoints()
     if borderSize > 0 then
+        regions.icon:SetPoint("TOPLEFT", borderSize, -borderSize)
+        regions.icon:SetPoint("BOTTOMRIGHT", -borderSize, borderSize)
         regions.border:ClearAllPoints()
-        regions.border:SetPoint("TOPLEFT", -borderSize, borderSize)
-        regions.border:SetPoint("BOTTOMRIGHT", borderSize, -borderSize)
+        regions.border:SetAllPoints()
         regions.border:Show()
     else
+        regions.icon:SetAllPoints()
         regions.border:Hide()
     end
 
     -- Blizzard writes the caster, whose identity is secret in restricted contexts.
     local casterName = regions.casterName
     local anchor = CASTER_NAME_SIDES[Setting("casterNamePosition")] or CASTER_NAME_SIDES.BOTTOM
-    local gap = borderSize + 2
+    local gap = 2
     local x = anchor.dx * gap + (Setting("casterNameOffsetX") or 0)
     local y = anchor.dy * gap + (Setting("casterNameOffsetY") or 0)
-    BR.DisplayFonts.Apply(casterName, Setting("casterNameSize") or 12)
+    BR.DisplayFonts.ApplyPixels(casterName, Setting("casterNameSize") or 12)
     casterName:ClearAllPoints()
     if anchor.dy ~= 0 then
         -- Two anchors cap the name at the icon width, and the missing word wrap
@@ -237,14 +244,14 @@ local function InitializeButton(button)
     button:SetIcon(regions.icon)
 
     -- The radial sweep over the icon. CooldownFrameTemplate carries the swipe
-    -- texture - a bare Cooldown frame draws nothing. Blizzard calls SetCooldown on
+    -- texture, and a bare Cooldown frame draws nothing. Blizzard calls SetCooldown on
     -- it from the aura's own duration, so the sweep runs for auras the addon cannot
     -- read. Reverse: the swipe UNCOVERS the icon as the time runs out.
     regions.cooldown = CreateFrame("Cooldown", nil, button, "CooldownFrameTemplate")
-    regions.cooldown:SetAllPoints(button)
+    regions.cooldown:SetAllPoints(regions.icon)
     regions.cooldown:SetDrawEdge(false)
     regions.cooldown:SetReverse(true)
-    -- The countdown text below belongs to the addon; the swipe must not print a second one.
+    -- The addon owns the countdown text, so the swipe must not print a second one.
     regions.cooldown:SetHideCountdownNumbers(true)
     button:SetDurationCooldown(regions.cooldown)
 
@@ -258,13 +265,13 @@ local function InitializeButton(button)
     regions.textHost:EnableMouse(false)
 
     -- SetDurationText stamps SecretAspect.Text/Alpha/VertexColor on this
-    -- fontstring: Blizzard writes and counts it down, the addon must never read it
+    -- fontstring. Blizzard writes and counts it down, and the addon must never read it
     -- back. That timer is the one piece of data the addon cannot obtain in a
     -- restricted context, so it is not optional.
     --
-    -- Placement and font belong to the addon; only the string is Blizzard's, and the
-    -- `textFormatter` option decides how it is rendered. Falls back to the stock
-    -- "42 s" formatter if the formatter or the option is rejected.
+    -- The addon owns the placement and the font, and Blizzard owns the string. The
+    -- `textFormatter` option decides how it renders. If the client rejects the
+    -- formatter or the option, the stock "42 s" formatter applies.
     regions.duration = regions.textHost:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     regions.duration:SetPoint("CENTER", button, "CENTER", 0, 0)
     regions.duration:SetJustifyH("CENTER")
@@ -284,7 +291,7 @@ local function InitializeButton(button)
     end
 
     regions.count = regions.textHost:CreateFontString(nil, "OVERLAY", "NumberFontNormalSmall")
-    regions.count:SetPoint("BOTTOMRIGHT", button, "BOTTOMRIGHT", -1, 1)
+    regions.count:SetPoint("BOTTOMRIGHT", regions.icon, "BOTTOMRIGHT", -1, 1)
     button:SetApplicationCount(regions.count)
 
     -- Registered once, like the countdown. The setting toggles this carrier, because
@@ -404,13 +411,12 @@ local GROWTH = {
     UP = { corner = "BOTTOMLEFT", h = "Right", v = "Up", vertical = true },
 }
 
----Growth is container-level flow-layout state, public on the container (unlike
----per-button styling): SetFlowLayout* since 68914, SetAuraLayout* before - resolve
----per call so either API generation works. Direction values are
----AnchorUtil.FlowDirection members, and there is no centered growth. The flow
----layout places buttons from its INTERNAL anchor point (default TOPLEFT),
----independent of the container's own anchor - the same corner must feed both, or
----the first icon lands on the wrong side of the mover.
+---Growth is flow-layout state of the container, and unlike per-button styling it is
+---public. The setters are SetFlowLayout* since 68914 and SetAuraLayout* before, so
+---each call resolves the name. Direction values are AnchorUtil.FlowDirection
+---members, and no centered growth exists. The flow layout places buttons from its
+---INTERNAL anchor point (default TOPLEFT), apart from the container's own anchor.
+---The same corner must feed both, or the first icon lands on the wrong side of the mover.
 local function ApplyGrowth(settings)
     local growth = GROWTH[settings.growDirection or "RIGHT"] or GROWTH.RIGHT
     container:ClearAllPoints()
@@ -522,8 +528,8 @@ local function ApplyConfig()
             container:SetAuraGroupCandidateFilters(GROUP_KEY, { includeSpellIDs = map })
             container:SetAuraGroupMaxFrameCount(GROUP_KEY, min(entryCount, MAX_FRAMES))
         end
-        -- elementWidth/Height feed the flow math only (packing, spacing); the
-        -- visible size is StyleButton's SetSize. The two must agree.
+        -- elementWidth/Height feed only the flow math (packing, spacing). StyleButton's
+        -- SetSize gives the visible size. The two must agree.
         container:SetAuraGroupLayout(GROUP_KEY, {
             elementSpacing = Setting("spacing") or 0,
             elementWidth = width,
@@ -635,9 +641,9 @@ local function EnsureFrames()
     -- anchor orphans the previous one under the same global name (WoW frames are
     -- never collected) along with its textures and fontstring.
     if not anchorFrame then
-        -- The container's parent is a plain frame the addon owns: the mover and any future
-        -- animated chrome must live OUTSIDE the button subtree, and a frame anchored
-        -- *to* a container inherits its layout restrictions.
+        -- The container's parent is a plain frame that the addon owns: the mover must
+        -- live OUTSIDE the button subtree, and a frame anchored *to* a container
+        -- inherits its layout restrictions.
         anchorFrame = CreateFrame("Frame", "BuffRemindersExternals", UIParent)
         anchorFrame:SetSize(GetIconDimensions())
         anchorFrame:SetMovable(true)
@@ -765,8 +771,7 @@ function ScheduleRecovery()
     end)
 end
 
----Driven by Display.lua's ToggleTestMode alongside the reminder categories. A
----denied reconfigure (toggled during combat) is retried by the lift watcher.
+---A denied reconfigure (toggled during combat) is retried by the lift watcher.
 local function SetTestMode(enabled)
     testMode = enabled == true
     Refresh()
@@ -776,21 +781,21 @@ end
 -- otherwise stays stale until the next settings change, and a degraded parse sticks
 -- until something forces a rebuild.
 local liftWatcher = CreateFrame("Frame")
-liftWatcher:RegisterEvent("PLAYER_REGEN_ENABLED")
-liftWatcher:RegisterEvent("ENCOUNTER_END")
-liftWatcher:RegisterEvent("PLAYER_ENTERING_WORLD")
-liftWatcher:RegisterEvent("ZONE_CHANGED_NEW_AREA")
+BR.Client.RegisterEvent(liftWatcher, "PLAYER_REGEN_ENABLED")
+BR.Client.RegisterEvent(liftWatcher, "ENCOUNTER_END")
+BR.Client.RegisterEvent(liftWatcher, "PLAYER_ENTERING_WORLD")
+BR.Client.RegisterEvent(liftWatcher, "ZONE_CHANGED_NEW_AREA")
 -- Cinematics drop the player's assistability, and UNIT_FACTION on the player is the
--- only edge an in-world cutscene fires - UNIT_FLAGS does not. CINEMATIC_STOP and
+-- only edge that an in-world cutscene fires. UNIT_FLAGS does not fire. CINEMATIC_STOP and
 -- STOP_MOVIE cover the skip paths, whose faction restore can order ahead of it.
-liftWatcher:RegisterEvent("CINEMATIC_STOP")
-liftWatcher:RegisterEvent("STOP_MOVIE")
-liftWatcher:RegisterUnitEvent("UNIT_FACTION", "player")
+BR.Client.RegisterEvent(liftWatcher, "CINEMATIC_STOP")
+BR.Client.RegisterEvent(liftWatcher, "STOP_MOVIE")
+BR.Client.RegisterEvent(liftWatcher, "UNIT_FACTION", "player")
 -- A ride keeps assistability down from the BOARDING transition to well past the
 -- exit, so ENTERING counts as an edge of its own.
-liftWatcher:RegisterUnitEvent("UNIT_ENTERING_VEHICLE", "player")
-liftWatcher:RegisterUnitEvent("UNIT_ENTERED_VEHICLE", "player")
-liftWatcher:RegisterUnitEvent("UNIT_EXITED_VEHICLE", "player")
+BR.Client.RegisterEvent(liftWatcher, "UNIT_ENTERING_VEHICLE", "player")
+BR.Client.RegisterEvent(liftWatcher, "UNIT_ENTERED_VEHICLE", "player")
+BR.Client.RegisterEvent(liftWatcher, "UNIT_EXITED_VEHICLE", "player")
 
 local RECOVERY_EVENTS = {
     CINEMATIC_STOP = true,
@@ -864,14 +869,10 @@ BR.CallbackRegistry:RegisterCallback("ExternalsRefresh", Refresh)
 -- `defaults` and fire VisualsRefresh. A change to them must restyle these buttons
 -- too. Refresh does nothing while the display is disabled.
 BR.CallbackRegistry:RegisterCallback("VisualsRefresh", Refresh)
-
-BR.AuraTracker = {
-    Refresh = Refresh,
-    SetUnlocked = SetUnlocked,
-    SetTestMode = SetTestMode,
-    BuildSpellIDMap = BuildSpellIDMap,
-    ---True when a reconfigure was denied and waits for a restriction lift.
-    IsApplyPending = function()
-        return applyPending
-    end,
-}
+BR.CallbackRegistry:RegisterCallback("TestModeChanged", function(_, enabled)
+    SetTestMode(enabled)
+end)
+-- The externals display has no category mover, but it shares the global frame lock.
+BR.CallbackRegistry:RegisterCallback("FrameLockChanged", function(_, locked)
+    SetUnlocked(not locked)
+end)

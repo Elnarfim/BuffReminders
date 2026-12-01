@@ -9,9 +9,9 @@ local BR = ns
 -- Import decodes before it commits and shows what the string adds, because a
 -- click action can carry a macro that runs on the importing player's character.
 --
--- The shell and both bodies are built one time and reused: a frame is never
--- destroyed, so a panel rebuilt per open would accumulate for the session. The
--- two bodies share the shell and only one of them is ever shown.
+-- The game never destroys a frame, so the module builds the shell and both
+-- bodies one time. A panel rebuilt per open accumulates for the session. The two
+-- bodies share the shell, and only one of them shows at a time.
 --
 -- The dialog opens over the custom buff editor, so its frame level sits above
 -- the shared dialog level.
@@ -57,6 +57,7 @@ local function EnsureShell()
     shell:Hide()
 
     shellTitle = shell:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+    BR.ApplyTitleColor(shellTitle)
     shellTitle:SetPoint("TOP", 0, -12)
 
     BR.Options.Helpers.AddCloseButton(shell)
@@ -106,32 +107,30 @@ end
 -- IMPORT PREVIEW
 -- ============================================================================
 
--- Same order the secure button resolves in, so the preview names what a click
--- will really do when a string carries more than one action.
+local function DescribeIDs(ids)
+    if type(ids) ~= "table" then
+        return tostring(ids)
+    end
+    return table.concat(ids, ", ")
+end
+
 local function DescribeAction(buff)
-    if buff.castMacro then
+    if buff.clickAction == "macro" then
         return buff.castMacro
     end
-    if buff.castItemID then
-        return L["CustomBuff.Action.Item"] .. " " .. buff.castItemID
+    if buff.clickAction == "item" then
+        return L["CustomBuff.Action.Item"]
     end
-    if buff.castSpellID then
+    if buff.clickAction == "spell" and buff.castSpellID then
         return L["CustomBuff.Action.Spell"] .. " " .. buff.castSpellID
     end
     return nil
 end
 
-local function DescribeSpells(spellID)
-    if type(spellID) ~= "table" then
-        return tostring(spellID)
-    end
-    return table.concat(spellID, ", ")
-end
-
 -- The box exists only while a string decodes, so the dialog stays a paste box
--- until there is something to describe. It grows to fit: a macro of several
--- lines is exactly what the reader must see in full, so nothing here clips it.
--- Fit() returns the new height and the caller resizes the dialog around it.
+-- until there is something to describe. The box grows to fit, because the reader
+-- must see a macro of several lines in full. Fit() returns the new height, and
+-- the caller resizes the dialog around it.
 local function CreatePreview(parent)
     local box = CreateFrame("Frame", nil, parent, "BackdropTemplate")
     box:SetSize(CONTENT_W, BOX_PAD * 2 + PREVIEW_ICON)
@@ -185,12 +184,15 @@ local function CreatePreview(parent)
             icon:SetTexture(texture)
         end
 
-        name:SetText(buff.name or DescribeSpells(buff.spellID))
+        name:SetText(buff.name or DescribeIDs(buff.spellID))
 
-        local lines = { L["CustomBuff.Share.Spells"] .. " " .. DescribeSpells(buff.spellID) }
+        local lines = { L["CustomBuff.Share.Spells"] .. " " .. DescribeIDs(buff.spellID) }
         local action = DescribeAction(buff)
         if action then
             lines[#lines + 1] = L["CustomBuff.Share.Runs"] .. " " .. action
+        end
+        if buff.itemIDs then
+            lines[#lines + 1] = L["CustomBuff.Share.Items"] .. " " .. DescribeIDs(buff.itemIDs)
         end
         detail:SetText(table.concat(lines, "\n"))
 
@@ -310,7 +312,6 @@ local function EnsureImportUI()
             return
         end
         shell:Hide()
-        BR.Display.Update()
         if ui.onImported then
             ui.onImported(key)
         end

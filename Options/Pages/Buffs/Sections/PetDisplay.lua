@@ -13,8 +13,6 @@ local Components = BR.Components
 
 local TEXCOORD_INSET = BR.TEXCOORD_INSET
 
-local UpdateDisplay = BR.Display.Update
-
 local Helpers = BR.Options.Helpers
 local LayoutSectionHeader = Helpers.LayoutSectionHeader
 
@@ -145,7 +143,7 @@ local function BuildOverlays(ctx, layout)
 
     local labelWidth = ctx.overlayLabelWidth
 
-    -- The zone and the offsets move the pet *name* text only. The family and
+    -- The zone and the offsets move the pet name text only. The family and
     -- spirit-beast lines keep their relative anchors below the name.
     local petLabelOff = {
         get = function()
@@ -169,17 +167,14 @@ local function BuildOverlays(ctx, layout)
         },
         isOff = petLabelOff.get,
         size = {
-            min = 50,
-            max = 200,
-            step = 10,
-            format = function(val)
-                return val .. "%"
-            end,
+            min = 6,
+            max = 32,
+            suffix = "px",
             get = function()
-                return BR.Config.Get("defaults.petLabelScale")
+                return BR.Config.Get("defaults.petLabelSize")
             end,
             set = function(val)
-                BR.Config.Set("defaults.petLabelScale", val)
+                BR.Config.Set("defaults.petLabelSize", val)
             end,
         },
         offsets = {
@@ -243,12 +238,7 @@ local function BuildOverlays(ctx, layout)
                 return isClassShown(class.key)
             end,
             onChange = function(checked)
-                local defaults = BR.profile.defaults
-                if not defaults.petLabelClasses then
-                    defaults.petLabelClasses = { HUNTER = true, WARLOCK = true, DEATHKNIGHT = true, MAGE = true }
-                end
-                defaults.petLabelClasses[class.key] = checked
-                UpdateDisplay()
+                BR.Config.Set("defaults.petLabelClasses." .. class.key, checked)
             end,
         })
         if previous then

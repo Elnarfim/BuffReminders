@@ -2,23 +2,21 @@ local _, ns = ...
 ---@class BR
 local BR = ns
 
+if BR.CLIENT ~= BR.ClientType.Retail then
+    return
+end
+
 -- ============================================================================
 -- BUFF PAGE SECTION: Externals Appearance
 -- ============================================================================
--- The whole body of the Externals tab on the Categories page. Externals are not a
--- real category: they have no categorySettings entry and no State entries. Thus
--- this section is standalone, not a _Template composition, but it follows the
--- template's section order. Blizzard controls the visibility, click-to-cast is
--- impossible on a forbidden button, and growth is container-level flow-layout
--- state with four directions only (the flow layout has no centered growth).
---
--- Icon keys follow the category convention: an Override checkbox gates them.
--- While the override is off, the keys inherit from the global defaults
--- (BR.GetExternalSetting resolves the gate) and render dimmed with the live
--- inherited values. Direction, text and tooltips have no `defaults`
--- counterpart, so they ignore the override.
---
--- This section is terminal: it owns the tab frame's height.
+-- The whole body of the Externals tab. Externals have no categorySettings entry and no
+-- reminder entries, so this section stands alone, in the section order of the template.
+-- Blizzard controls the visibility, click to cast is impossible on a forbidden button,
+-- and the container flow layout grows in four directions only, with no center.
+-- An Override checkbox gates the icon keys. While it is off, they inherit the global
+-- defaults through BR.GetExternalSetting. Direction, text and tooltips have no
+-- `defaults` counterpart, so they ignore the override.
+-- The section owns the height of the tab frame.
 
 local L = BR.L
 local Components = BR.Components
@@ -152,8 +150,8 @@ local function BuildAppearance(parent, layout)
             end
             return L["DisabledReason.OverrideSection"]
         end,
-        spacingPx = true,
         zoomMax = 40,
+        spacingMin = 0,
     })
     gridFrame:SetSize(480, grid.height)
     layout:Space(grid.height)
@@ -175,6 +173,7 @@ local function BuildOverlays(parent, layout)
         size = {
             min = 8,
             max = 32,
+            suffix = "px",
             get = function()
                 return Setting("durationSize") or 16
             end,
@@ -223,6 +222,7 @@ local function BuildOverlays(parent, layout)
         size = {
             min = 6,
             max = 40,
+            suffix = "px",
             get = function()
                 return Setting("casterNameSize") or 12
             end,

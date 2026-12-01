@@ -4,11 +4,10 @@ local BR = ns
 
 -- ============================================================================
 -- MOVER FRAME SYSTEM
--- Draggable positioning frames shown when the addon is "unlocked."
--- Each category (and the main combined frame) gets its own mover.
+-- Draggable positioning frames that show while the addon is unlocked. The main
+-- frame, each category and each detached icon has its own mover.
 -- ============================================================================
 
--- Lua stdlib locals
 local floor = math.floor
 local format = string.format
 local strfind = string.find
@@ -16,7 +15,7 @@ local tinsert, tconcat = table.insert, table.concat
 local wipe = wipe
 
 local L = BR.L
-local CATEGORIES = BR.CATEGORIES
+local CATEGORIES = BR.AVAILABLE_CATEGORIES
 local CATEGORY_LABELS = BR.CATEGORY_LABELS
 local DIRECTION_ANCHORS = BR.DIRECTION_ANCHORS
 
@@ -28,6 +27,32 @@ local IsCategorySplit = BR.Helpers.IsCategorySplit
 local IsIconDetached = BR.Helpers.IsIconDetached
 
 local BORDER_R, BORDER_G, BORDER_B = unpack(BR.Colors.Border)
+
+local MOVER_BODY = BR.Theme.mover.body
+local MOVER_EDGE = BR.Theme.mover.edge
+local MOVER_TEXT = BR.Theme.mover.text
+local MOVER_EDGE_SIZE = 2
+
+local function AddMoverEdge(mover, color)
+    local r, g, b, a = color[1], color[2], color[3], color[4]
+    local sides = {
+        { "TOPLEFT", "TOPRIGHT", nil, MOVER_EDGE_SIZE },
+        { "BOTTOMLEFT", "BOTTOMRIGHT", nil, MOVER_EDGE_SIZE },
+        { "TOPLEFT", "BOTTOMLEFT", MOVER_EDGE_SIZE, nil },
+        { "TOPRIGHT", "BOTTOMRIGHT", MOVER_EDGE_SIZE, nil },
+    }
+    for _, side in ipairs(sides) do
+        local line = mover:CreateTexture(nil, "BORDER")
+        line:SetColorTexture(r, g, b, a)
+        line:SetPoint(side[1], 0, 0)
+        line:SetPoint(side[2], 0, 0)
+        if side[3] then
+            line:SetWidth(side[3])
+        else
+            line:SetHeight(side[4])
+        end
+    end
+end
 
 local ANCHOR_COORD_FN = {
     LEFT = function(m, px, py)
@@ -58,8 +83,10 @@ local ANCHOR_COORD_FN = {
 
 local moverFrames = {}
 local detachedMoverFrames = {}
-local lastDirection = {} -- Tracks previous growDirection per catKey for position conversion
-local coordPopup -- Shared coordinate popup (shown on the active mover)
+local lastDirection = {} -- Previous growDirection per catKey, for the position conversion
+-- Shared coordinate popup, shown on the active mover
+---@type CoordinatePopup?
+local coordPopup
 
 -- Displays that are not buff categories but share the coordinate popup, keyed the
 -- same way a catKey is. Each adapter owns its own settings table and its own
@@ -79,12 +106,12 @@ local ANCHOR_TO_CENTER = {
     BOTTOMRIGHT = { x = -0.5, y = 0.5 },
 }
 
-local ResolveAnchorParent -- forward declaration, set after BR.Display is available
-local EXT_DIRECTION_ANCHORS -- forward declaration
+-- InitializeMovers sets these at runtime.
+local ResolveAnchorParent
+local EXT_DIRECTION_ANCHORS
 
 local EDIT_MODE_DIM_ALPHA = 0.3
 
----Round a number to the nearest integer
 local function RoundCoord(x)
     return floor(x + 0.5)
 end
@@ -95,9 +122,8 @@ local function ConvertPosition(oldAnchor, newAnchor, x, y, width, height)
     return RoundCoord(x + (o.x - n.x) * width), RoundCoord(y + (o.y - n.y) * height)
 end
 
----Get the saved position table for a category key or detached icon key
 ---@param catKey string "main", a category name, a detached icon buff key, or a registered target
----@return table position {point, x, y}; a target supplies x and y only
+---@return table position {point, x, y}, or only x and y for a target
 local function GetSavedPosition(catKey)
     local target = moverTargets[catKey]
     if target then
@@ -122,11 +148,17 @@ local function GetSavedPosition(catKey)
         or { point = "CENTER", x = 0, y = 0 }
 end
 
--- Forward declarations
 local PositionMoverFrame
 local SaveDetachedPosition, PositionDetachedMoverFrame
 
----Save a position for a category key (or detached icon key) and reposition its frame
+-- Click overlays sit at screen coordinates, so each move of a container must sync them.
+local function ScheduleOverlaySync()
+    if BR.SecureButtons then
+        BR.SecureButtons.ScheduleSecureSync()
+    end
+end
+
+---Save a position for a category key or a detached icon key, and reposition its frame.
 ---@param catKey string "main", a category name, or a detached icon buff key
 ---@param x number
 ---@param y number
@@ -140,18 +172,11 @@ local function SavePosition(catKey, x, y)
     if IsIconDetached(catKey) then
         SaveDetachedPosition(catKey, x, y)
         PositionDetachedMoverFrame(catKey)
+        ScheduleOverlaySync()
         return
     end
 
-    local db = BR.profile
-    if not db.categorySettings then
-        ---@diagnostic disable-next-line: missing-fields
-        db.categorySettings = {}
-    end
-    if not db.categorySettings[catKey] then
-        db.categorySettings[catKey] = {}
-    end
-    db.categorySettings[catKey].position = { x = x, y = y }
+    BR.Config.Set("categorySettings." .. catKey .. ".position", { x = x, y = y })
 
     local container = catKey == "main" and BR.Display.mainFrame or BR.Display.categoryFrames[catKey]
     if container then
@@ -169,6 +194,7 @@ local function SavePosition(catKey, x, y)
     end
 
     PositionMoverFrame(catKey)
+    ScheduleOverlaySync()
 end
 
 local function GetMainFrameLabel()
@@ -249,67 +275,61 @@ end
 
 ---Write coordinates into the popup while its own display moves.
 local function SyncPopupCoords(key, x, y)
-    if IsPopupShownFor(key) then
+    if coordPopup and IsPopupShownFor(key) then
         coordPopup.xEdit:SetText(tostring(x))
         coordPopup.yEdit:SetText(tostring(y))
     end
 end
 
 local function HidePopupFor(key)
-    if IsPopupShownFor(key) then
+    if coordPopup and IsPopupShownFor(key) then
         coordPopup:Hide()
     end
+end
+
+---The saved position of a category mover at its current place. A drag keeps the anchor
+---frame, so the offsets are relative to it. Only the coordinate popup clears an anchor.
+---@return number x
+---@return number y
+---@return string point
+---@return Frame relativeTo
+---@return string relativePoint
+local function CategoryMoverOffsets(mover, catKey)
+    local direction = GetCategorySettings(catKey).growDirection or "CENTER"
+    local anchor = DIRECTION_ANCHORS[direction] or "CENTER"
+
+    local extFrame, extPoint = ResolveAnchorParent(catKey)
+    if extFrame then
+        local extAnchor = EXT_DIRECTION_ANCHORS[extPoint] and EXT_DIRECTION_ANCHORS[extPoint][direction] or anchor
+        local x, y = AnchoredOffsets(mover, extAnchor, extFrame, extPoint)
+        if x and y then
+            return x, y, extAnchor, extFrame, extPoint
+        end
+    end
+
+    -- With no anchor frame, or one with no rect, the offsets are relative to UIParent.
+    local px, py = UIParent:GetCenter()
+    local x, y
+    local coordFn = ANCHOR_COORD_FN[anchor]
+    if coordFn then
+        x, y = coordFn(mover, px, py)
+    else -- CENTER
+        local cx, cy = mover:GetCenter()
+        x, y = cx - px, cy - py
+    end
+    return RoundCoord(x), RoundCoord(y), anchor, UIParent, "CENTER"
 end
 
 local function FinishMoverDrag(mover, catKey)
     mover.isDragging = false
     mover:SetScript("OnUpdate", nil)
     mover:StopMovingOrSizing()
-    local settings = GetCategorySettings(catKey)
-    local direction = settings.growDirection or "CENTER"
-    local anchor = DIRECTION_ANCHORS[direction] or "CENTER"
-    local x, y
-
-    -- Anchored frame: dragging adjusts the offsets RELATIVE TO the anchor
-    -- frame instead of silently deleting the anchor (clearing an anchor is an
-    -- explicit action in the coordinate popup, never a drag side effect).
-    local extFrame, extPoint = ResolveAnchorParent(catKey)
-    if extFrame then
-        local extAnchor = EXT_DIRECTION_ANCHORS[extPoint] and EXT_DIRECTION_ANCHORS[extPoint][direction] or anchor
-        x, y = AnchoredOffsets(mover, extAnchor, extFrame, extPoint)
-        if x and y then
-            mover:ClearAllPoints()
-            mover:SetPoint(extAnchor, extFrame, extPoint, x, y)
-            SavePosition(catKey, x, y)
-            SyncPopupCoords(catKey, x, y)
-            RestoreContainer(catKey)
-            if BR.SecureButtons then
-                BR.SecureButtons.ScheduleSecureSync()
-            end
-            return
-        end
-    end
-
-    -- No anchor frame (or it is not laid out): UIParent-relative
-    local px, py = UIParent:GetCenter()
-    local coordFn = ANCHOR_COORD_FN[anchor]
-    if coordFn then
-        x, y = coordFn(mover, px, py)
-        x = RoundCoord(x)
-        y = RoundCoord(y)
-    else -- CENTER
-        local cx, cy = mover:GetCenter()
-        x = RoundCoord(cx - px)
-        y = RoundCoord(cy - py)
-    end
+    local x, y, point, relativeTo, relativePoint = CategoryMoverOffsets(mover, catKey)
     mover:ClearAllPoints()
-    mover:SetPoint(anchor, UIParent, "CENTER", x, y)
+    mover:SetPoint(point, relativeTo, relativePoint, x, y)
     SavePosition(catKey, x, y)
     SyncPopupCoords(catKey, x, y)
     RestoreContainer(catKey)
-    if BR.SecureButtons then
-        BR.SecureButtons.ScheduleSecureSync()
-    end
 end
 
 local ANCHOR_POINT_OPTIONS = {
@@ -326,9 +346,9 @@ local ANCHOR_POINT_OPTIONS = {
 
 local rad = math.rad
 
--- The anchor targets offered without being asked for. Everything else reaches the
--- dropdown by being picked from the screen, which remembers it in the user's own
--- list - so this stays short and never has to keep up with the next interface.
+-- The anchor targets that the dropdown always offers. Any other frame reaches the
+-- dropdown through a pick from the screen, which adds it to the custom anchor list.
+-- So this list stays short and needs no update for a new interface.
 local STATIC_ANCHOR_FRAMES = {
     { name = "PlayerFrame", source = "Blizzard", role = "player" },
     { name = "TargetFrame", source = "Blizzard", role = "target" },
@@ -356,7 +376,7 @@ local ROLE_LABELS = {
 }
 
 -- The unit a frame reports, mapped to the words a player uses for it. Only these
--- earn a role in a label; every other unit reads as a plain frame name.
+-- units get a role in a label. Every other unit reads as a plain frame name.
 local UNIT_ROLE_LABEL = {
     player = ROLE_LABELS.player,
     target = ROLE_LABELS.target,
@@ -422,8 +442,8 @@ local function UnitOfFrame(frame)
 end
 
 ---Anchorable name of a frame: it must resolve back through _G, because the anchor
----is stored as a name. The addon's own frames are excluded - anchoring the display
----to itself is not a position.
+---is stored as a name. The addon's own frames are excluded, because an anchor of the
+---display to itself is not a position.
 ---@return string?
 local function AnchorableName(frame)
     local name = Plain(frame.GetName and frame:GetName())
@@ -509,9 +529,9 @@ end
 -- ============================================================================
 -- FRAME PICKER
 -- ============================================================================
--- Point at the frame you want and click it. This is how a target that no list can
--- name - a container, a bar, a frame from any interface - reaches the dropdown: a
--- pick is remembered in the user's own anchor list.
+-- The player points at a frame and clicks it. This is how a target that no list can
+-- name, such as a container, a bar or a frame from any interface, reaches the
+-- dropdown: a pick goes into the custom anchor list.
 --
 -- The client already knows which frame the pointer is over, so this asks it once a
 -- tick and walks no frames of its own. Nothing here captures the mouse: the button
@@ -665,7 +685,7 @@ local function CreatePickFrames()
     end)
 end
 
----End picking. `name` is the chosen frame, or nil when the user cancelled.
+---End picking. `name` is the chosen frame, or nil when the user canceled.
 StopPicking = function(name)
     if pickTicker then
         pickTicker:Cancel()
@@ -781,13 +801,26 @@ local function UpdateMoverCaption(catKey)
     )
 end
 
+---@class CoordinatePopup: Frame, BackdropTemplate
+---@field catKey? string
+---@field xEdit EditBox
+---@field yEdit EditBox
+---@field anchorText FontString
+---@field anchorBtn Button|BackdropTemplate
+---@field anchorMenu Frame|BackdropTemplate
+---@field pointText FontString
+---@field pointBtn Button|BackdropTemplate
+---@field pointArrow Texture
+---@field pointMenu Frame|BackdropTemplate
+---@field RefreshFonts fun(self: CoordinatePopup)
+
 -- Coordinate popup: shared singleton for typing exact X/Y positions and anchor settings
 local function CreateCoordinatePopup()
     local popupFonts = {}
     local function ApplyFont(obj, size, outline)
         TrackFont(popupFonts, obj, size, outline)
     end
-    local popup = CreateFrame("Frame", nil, UIParent, "BackdropTemplate")
+    local popup = CreateFrame("Frame", nil, UIParent, "BackdropTemplate") --[[@as CoordinatePopup]]
     popup:SetSize(240, 210)
     popup:SetFrameStrata("DIALOG")
     popup:SetClampedToScreen(true)
@@ -889,8 +922,8 @@ local function CreateCoordinatePopup()
     anchorArrow:SetRotation(rad(-90))
     anchorArrow:SetVertexColor(0.6, 0.6, 0.6, 1)
 
-    -- Click-away overlay: closes open dropdown menus when clicking outside
-    -- Parented to UIParent at FULLSCREEN_DIALOG strata (above DIALOG popup, below TOOLTIP menus)
+    -- A click outside the dropdown menus closes them. The strata sits above the
+    -- DIALOG popup and below the TOOLTIP menus.
     local clickAway = CreateFrame("Button", nil, UIParent)
     clickAway:SetFrameStrata("FULLSCREEN_DIALOG")
     clickAway:SetAllPoints(UIParent)
@@ -951,25 +984,15 @@ local function CreateCoordinatePopup()
         end
         anchorText:SetText(AnchorFrameLabel(frameName) or L["Mover.NoneScreenCenter"])
         anchorMenu:Hide()
-        -- Set the anchor in the DB directly, reset the position to (0,0), then
-        -- refresh once. A refresh before the reset places the frame at the old
-        -- offsets, so the frame moves twice.
         local target = moverTargets[catKey]
         if target then
             target.SetAnchorFrame(frameName)
             SavePosition(catKey, 0, 0)
         else
-            local db = BR.profile
-            if not db.categorySettings then
-                ---@diagnostic disable-next-line: missing-fields
-                db.categorySettings = {}
-            end
-            if not db.categorySettings[catKey] then
-                db.categorySettings[catKey] = {}
-            end
-            db.categorySettings[catKey].anchorFrame = frameName
+            -- The position resets first, so the LayoutRefresh of the anchor write uses
+            -- the final offsets.
             SavePosition(catKey, 0, 0)
-            BR.CallbackRegistry:TriggerEvent("LayoutRefresh")
+            BR.Config.Set("categorySettings." .. catKey .. ".anchorFrame", frameName)
         end
         SyncPopupCoords(catKey, 0, 0)
         UpdateMoverCaption(catKey)
@@ -1169,10 +1192,10 @@ local function CreateCoordinatePopup()
     local applyBtn = BR.CreateButton(popup, L["Mover.Apply"], function()
         local xVal = tonumber(xEdit:GetText())
         local yVal = tonumber(yEdit:GetText())
-        if not xVal or not yVal then
+        local catKey = popup.catKey
+        if not xVal or not yVal or not catKey then
             return
         end
-        local catKey = popup.catKey
         xVal = RoundCoord(xVal)
         yVal = RoundCoord(yVal)
         SavePosition(catKey, xVal, yVal)
@@ -1183,11 +1206,13 @@ local function CreateCoordinatePopup()
         yEdit:SetFocus()
     end)
 
-    xEdit:SetScript("OnEnterPressed", function()
+    xEdit:SetScript("OnEnterPressed", function(self)
         applyBtn:Click()
+        self:ClearFocus()
     end)
-    yEdit:SetScript("OnEnterPressed", function()
+    yEdit:SetScript("OnEnterPressed", function(self)
         applyBtn:Click()
+        self:ClearFocus()
     end)
     yEdit:SetScript("OnTabPressed", function()
         xEdit:SetFocus()
@@ -1220,7 +1245,6 @@ local function CreateCoordinatePopup()
     return popup
 end
 
--- Show the shared popup anchored to a specific mover, populated with its coords
 local function ShowCoordinatePopup(catKey, mover)
     if not coordPopup then
         coordPopup = CreateCoordinatePopup()
@@ -1251,7 +1275,7 @@ local function ShowCoordinatePopup(catKey, mover)
     coordPopup.anchorMenu:Hide()
     coordPopup.pointMenu:Hide()
 
-    -- Disable anchor controls for detached icons (they always use screen center)
+    -- A detached icon is always relative to the screen center.
     coordPopup.anchorBtn:SetEnabled(not isDetached)
     local hasAnchor = not isDetached and anchorName ~= nil and anchorName ~= ""
     coordPopup.pointBtn:SetEnabled(hasAnchor)
@@ -1266,35 +1290,24 @@ local function ShowCoordinatePopup(catKey, mover)
     coordPopup:Show()
 end
 
--- Update the shared popup's edit boxes from live mover position during drag
+---Write the live mover position into the popup during a drag, in the coordinates that the drop saves.
 local function UpdatePopupLive(mover, catKey)
     if not coordPopup or not coordPopup:IsShown() then
         return
     end
-    -- Anchor is always cleared on drag start, so this is always UIParent-relative
-    -- Detached icons always use CENTER anchor
-    local anchor
-    if IsIconDetached(catKey) then
-        anchor = "CENTER"
-    else
-        local settings = GetCategorySettings(catKey)
-        anchor = DIRECTION_ANCHORS[settings.growDirection or "CENTER"] or "CENTER"
-    end
-    local px, py = UIParent:GetCenter()
     local x, y
-    local coordFn = ANCHOR_COORD_FN[anchor]
-    if coordFn then
-        x, y = coordFn(mover, px, py)
-    else
+    if IsIconDetached(catKey) then
+        local px, py = UIParent:GetCenter()
         local cx, cy = mover:GetCenter()
-        x = cx - px
-        y = cy - py
+        x, y = RoundCoord(cx - px), RoundCoord(cy - py)
+    else
+        x, y = CategoryMoverOffsets(mover, catKey)
     end
-    coordPopup.xEdit:SetText(tostring(RoundCoord(x)))
-    coordPopup.yEdit:SetText(tostring(RoundCoord(y)))
+    coordPopup.xEdit:SetText(tostring(x))
+    coordPopup.yEdit:SetText(tostring(y))
 end
 
--- The mover matches the category's iconSize for accurate positioning.
+-- The mover has the iconSize of its category, so it covers the icon it positions.
 local function CreateMoverFrame(catKey, displayName)
     local ApplyFont = BR.DisplayFonts.Apply
     local catSettings = GetCategorySettings(catKey)
@@ -1311,18 +1324,19 @@ local function CreateMoverFrame(catKey, displayName)
 
     local bg = mover:CreateTexture(nil, "BACKGROUND")
     bg:SetAllPoints()
-    bg:SetColorTexture(0, 0.7, 0, 0.6)
+    bg:SetColorTexture(unpack(MOVER_BODY))
+    AddMoverEdge(mover, MOVER_EDGE)
 
     mover.label = mover:CreateFontString(nil, "OVERLAY")
     mover.label:SetPoint("BOTTOM", mover, "TOP", 0, 4)
     ApplyFont(mover.label, 11)
-    mover.label:SetTextColor(0.4, 1, 0.4, 1)
+    mover.label:SetTextColor(unpack(MOVER_TEXT))
     mover.label:SetText(displayName or catKey)
 
     mover.anchorText = mover:CreateFontString(nil, "OVERLAY")
     mover.anchorText:SetPoint("TOP", mover, "BOTTOM", 0, -4)
     ApplyFont(mover.anchorText, 11)
-    mover.anchorText:SetTextColor(0.4, 1, 0.4, 1)
+    mover.anchorText:SetTextColor(unpack(MOVER_TEXT))
 
     mover.catKey = catKey
 
@@ -1353,7 +1367,7 @@ local function CreateMoverFrame(catKey, displayName)
     mover:SetScript("OnDragStart", function(self)
         GameTooltip:Hide()
         DimContainer(catKey)
-        -- Hide sub-icon action buttons so they do not linger at old positions during drag
+        -- The sub-icon buttons sit at screen coordinates and do not follow the drag.
         if BR.SecureButtons then
             BR.SecureButtons.HideSecureFramesForCatKey(catKey)
         end
@@ -1409,7 +1423,7 @@ PositionMoverFrame = function(catKey)
         mover:SetPoint(anchor, UIParent, "CENTER", pos.x or 0, pos.y or 0)
     end
     if coordPopup and coordPopup:IsShown() and coordPopup.catKey == catKey then
-        -- Do not overwrite text while the user edits it
+        -- Keep the text that the user edits.
         if not coordPopup.xEdit:HasFocus() and not coordPopup.yEdit:HasFocus() then
             coordPopup.xEdit:SetText(tostring(pos.x or 0))
             coordPopup.yEdit:SetText(tostring(pos.y or 0))
@@ -1421,7 +1435,6 @@ end
 -- DETACHED ICON MOVERS
 -- ============================================================================
 
----Get saved position for a detached icon
 ---@param key string Buff key
 ---@return table position {x, y}
 local function GetDetachedSavedPosition(key)
@@ -1432,7 +1445,6 @@ local function GetDetachedSavedPosition(key)
     return { x = 0, y = 0 }
 end
 
----Save position for a detached icon and reposition its container
 ---@param key string Buff key
 ---@param x number
 ---@param y number
@@ -1454,7 +1466,6 @@ SaveDetachedPosition = function(key, x, y)
     end
 end
 
----Finish drag for a detached icon mover
 ---@param mover table The mover frame
 ---@param key string Buff key
 local function FinishDetachedMoverDrag(mover, key)
@@ -1473,12 +1484,9 @@ local function FinishDetachedMoverDrag(mover, key)
         coordPopup.yEdit:SetText(tostring(y))
     end
     RestoreContainer(key)
-    if BR.SecureButtons then
-        BR.SecureButtons.ScheduleSecureSync()
-    end
+    ScheduleOverlaySync()
 end
 
----Position a detached mover at its saved coordinates
 ---@param key string Buff key
 PositionDetachedMoverFrame = function(key)
     local mover = detachedMoverFrames[key]
@@ -1496,10 +1504,9 @@ PositionDetachedMoverFrame = function(key)
     end
 end
 
----Create a mover frame for a detached icon
 ---@param key string Buff key
 ---@param displayName string Display name for the label
----@return table? mover The mover frame, or nil if in combat
+---@return table? mover nil in combat
 local function CreateDetachedMover(key, displayName)
     if InCombatLockdown() then
         return nil
@@ -1508,7 +1515,7 @@ local function CreateDetachedMover(key, displayName)
     local ApplyFont = BR.DisplayFonts.Apply
     local buffFrame = BR.Display.frames[key]
     local effectiveCat = "main"
-    if buffFrame and buffFrame.buffCategory then
+    if buffFrame then
         local cat = buffFrame.buffCategory
         if IsCategorySplit(cat) or BR.Config.HasCustomAppearance(cat) then
             effectiveCat = cat
@@ -1526,7 +1533,7 @@ local function CreateDetachedMover(key, displayName)
     mover:EnableMouse(true)
     mover:RegisterForDrag("LeftButton")
 
-    -- Yellow background to distinguish from category movers
+    -- The yellow body tells a detached mover from a category mover.
     local bg = mover:CreateTexture(nil, "BACKGROUND")
     bg:SetAllPoints()
     bg:SetColorTexture(0.9, 0.7, 0, 0.6)
@@ -1550,7 +1557,7 @@ local function CreateDetachedMover(key, displayName)
     function mover:UpdateSize()
         local bf = BR.Display.frames[key]
         local eCat = "main"
-        if bf and bf.buffCategory then
+        if bf then
             local c = bf.buffCategory
             if IsCategorySplit(c) or BR.Config.HasCustomAppearance(c) then
                 eCat = c
@@ -1609,7 +1616,6 @@ local function CreateDetachedMover(key, displayName)
 end
 
 local function InitializeMovers()
-    -- Resolve forward declarations now that BR.Display is available
     ResolveAnchorParent = BR.Display.ResolveAnchorParent
     EXT_DIRECTION_ANCHORS = BR.EXT_DIRECTION_ANCHORS
 
@@ -1630,7 +1636,6 @@ local function AreAllCategoriesSplit()
     return true
 end
 
--- Update mover frame visibility and labels based on lock/split state.
 -- ClearAllPoints cancels an active StartMoving() drag, so PositionMoverFrame returns
 -- early while mover.isDragging is true. Never bypass that guard.
 local function UpdateAnchor()
@@ -1675,6 +1680,7 @@ local function UpdateAnchor()
                     detachedMoverFrames[key] = CreateDetachedMover(key, BR.Helpers.GetBuffDisplayName(key))
                 end
                 if detachedMoverFrames[key] then
+                    detachedMoverFrames[key].label:SetText(BR.Helpers.GetBuffDisplayName(key))
                     detachedMoverFrames[key]:UpdateSize()
                     PositionDetachedMoverFrame(key)
                     detachedMoverFrames[key]:Show()
@@ -1684,7 +1690,6 @@ local function UpdateAnchor()
             end
         end
     end
-    -- Hide movers for icons that are no longer detached
     for key, mover in pairs(detachedMoverFrames) do
         if not (db.detachedIcons and db.detachedIcons[key]) then
             mover:Hide()
@@ -1717,7 +1722,7 @@ local function ConvertDirectionPositions()
         local settings = GetCategorySettings(catKey)
         local dir = settings.growDirection or "CENTER"
         local oldDir = lastDirection[catKey]
-        -- Skip conversion when externally anchored (offset is relative to the anchor, not UIParent)
+        -- The offset of an anchored display is relative to the anchor, so it needs no conversion.
         if oldDir and oldDir ~= dir and not ResolveAnchorParent(catKey) then
             local oldAnchor = DIRECTION_ANCHORS[oldDir] or "CENTER"
             local newAnchor = DIRECTION_ANCHORS[dir] or "CENTER"
@@ -1740,7 +1745,6 @@ local function SyncDirectionCache()
     end
 end
 
--- Reposition all mover frames from the active profile's saved positions.
 local function RepositionAllFrames()
     PositionMoverFrame("main")
     for _, category in ipairs(CATEGORIES) do

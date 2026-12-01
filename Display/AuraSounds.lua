@@ -2,6 +2,10 @@ local _, ns = ...
 ---@class BR
 local BR = ns
 
+if BR.CLIENT ~= BR.ClientType.Retail then
+    return
+end
+
 -- ============================================================================
 -- EXTERNALS: SOUND ALERTS
 -- ============================================================================
@@ -33,7 +37,7 @@ local IsAddOnRestrictionActive = C_RestrictedActions and C_RestrictedActions.IsA
 
 local RESTRICTION = Enum.AddOnRestrictionType
 local TRIGGER_ADDED = Enum.UnitAuraSoundTrigger and Enum.UnitAuraSoundTrigger.Added or 0
--- Same channel the addon plays its reminder sounds on (Display.lua).
+-- The channel of the reminder sounds.
 local CHANNEL = "Master"
 
 local Settings = BR.GetExternalSettings
@@ -49,7 +53,7 @@ local active = {}
 -- Set when a registration was refused, so the lift watcher retries.
 local pending = false
 
----True while a registration is refused. An encounter blocks it outright; a
+---True while a registration is refused. An encounter blocks it outright. A
 ---keystone run blocks it once combat starts.
 ---@return boolean
 local function IsRestricted()
@@ -191,8 +195,8 @@ end
 
 local watcher = CreateFrame("Frame")
 -- Registrations do not survive a reload, so login rebuilds them all.
-watcher:RegisterEvent("PLAYER_ENTERING_WORLD")
-watcher:RegisterEvent("ADDON_RESTRICTION_STATE_CHANGED")
+BR.Client.RegisterEvent(watcher, "PLAYER_ENTERING_WORLD")
+BR.Client.RegisterEvent(watcher, "ADDON_RESTRICTION_STATE_CHANGED")
 watcher:SetScript("OnEvent", function(_, event, _, state)
     if event == "ADDON_RESTRICTION_STATE_CHANGED" then
         -- state 0 = Enum.AddOnRestrictionState.Inactive. Only a lift lets a

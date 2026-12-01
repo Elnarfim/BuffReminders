@@ -309,14 +309,11 @@ L["Display.MinimapHidden"] = "미니맵 아이콘이 숨겨졌습니다."
 L["Display.MinimapShown"] = "미니맵 아이콘이 표시됩니다."
 L["Display.Description"] = "누락된 버프를 한꺼번에 확인하세요."
 L["Display.OpenOptions"] = "옵션 열기"
-L["Display.SlashCommands"] = "슬래시 명령어: /br, /br lock, /br unlock, /br test, /br minimap, /br snooze"
+L["Display.SlashCommands"] = "슬래시 명령어: /br, /br lock, /br unlock, /br test, /br minimap, /br snooze, /br auras"
 L["Display.MinimapLeftClick"] = "|cFFCFCFCF왼쪽 클릭|r: 옵션"
 L["Display.MinimapRightClick"] = "|cFFCFCFCF오른쪽 클릭|r: 테스트 모드"
-L["Display.DismissConsumablesChat"] = "소모품 알림이 다음 로딩 화면까지 숨겨집니다."
 L["Display.LoginFirstInstall"] =
     "설치해 주셔서 감사합니다! |cFFFFD100/br unlock|r을 입력하여 버프 표시를 이동하거나, |cFFFFD100/br|r 옵션 패널 하단의 버튼을 사용하세요."
-L["Display.LoginSnooze"] =
-    "우클릭으로 소모품 알림 해제: 소모품에 우클릭이나 |cFFFFD100/br snooze|r를 입력하면 리마인더를 이번 세션에서만 해제할 수 있습니다."
 L["Display.LoginCasterName"] =
     "외부 버프는 이제 버프마다 시전자를 표시할 수 있습니다. |cFFFFD100/br|r > 카테고리 > 외부 버프에서 켜세요."
 
@@ -577,11 +574,6 @@ L["Options.Direction.Desc"] =
 L["Options.ClickToCast"] = "클릭으로 시전"
 L["Options.ClickToCast.DescFull"] =
     "버프 아이콘을 클릭해 해당 주문을 시전할 수 있습니다.(비전투 시에만) 내 캐릭터가 시전 가능한 주문에만 작동합니다."
-L["Options.RightClickSnooze"] = "우클릭으로 알림 일시 중지"
-L["Options.RightClickSnooze.Desc"] =
-    "소모품 아이콘을 우클릭하면 알림을 일시 중지합니다. 이 옵션을 끄면 우클릭으로도 소모품을 사용합니다."
-L["Options.ClickToCast.SnoozeNote"] =
-    "일시 중지하면 다음 로딩 화면이 나올 때까지 소모품 알림이 숨겨집니다. |cFFFFD100/br snooze|r 명령어는 항상 동작합니다."
 L["Options.HoverHighlight"] = "마우스오버 강조"
 L["Options.HoverHighlight.Desc"] = "클릭 가능한 버프 아이콘에 마우스를 올리면 희미한 강조 효과가 표시됩니다."
 L["Options.RequestBuffInChat"] = "없는 버프를 채팅으로 요청"
@@ -617,9 +609,6 @@ L["Options.PetSpecIcon.Desc"] =
     "마우스를 올리면 소환수 아이콘이 특성 능력(교활, 야성, 끈기)으로 바뀝니다."
 L["Options.ShowItemTooltips"] = "아이템 툴팁 표시"
 L["Options.ShowItemTooltips.Desc"] = "소모품 아이콘에 마우스를 올리면 아이템 툴팁이 표시됩니다."
-L["Options.ShowBuffTooltips"] = "버프 툴팁 표시"
-L["Options.ShowBuffTooltips.Desc"] =
-    "이 카테고리의 버프 아이콘에 마우스를 올리면 주문 툴팁과 걸어준 직업이 표시됩니다."
 L["Options.PetPassiveCombat"] = "전투 중에만 수동적 소환수 알림"
 L["Options.PetPassiveCombat.Desc"] =
     "전투 중에만 수동적 소환수 알림을 표시합니다. 비활성화 시 항상 표시됩니다."
@@ -648,23 +637,14 @@ L["Options.PetLabels.Desc"] = "각 아이콘 아래에 소환수 이름과 특�
 -- ============================================================================
 L["Options.ConsumableTextScale"] = "기본 크기"
 L["Options.ConsumableTextScale.Title"] = "기본 텍스트 크기"
-L["Options.ConsumableTextScale.Desc"] =
-    "아이콘 크기 비율에 따른 개수, 능력치 라벨, 등급의 글꼴 크기입니다. 아래에서 3개 항목을 각자 설정할 수 있습니다."
-L["Options.ConsumableBadgeOnSubIcons"] = "하위 아이콘에 등급 표시"
-L["Options.ConsumableBadgeOnSubIcons.Title"] = "하위 아이콘 등급 표시"
-L["Options.ConsumableBadgeOnSubIcons.Desc"] =
-    '주 아이콘을 제외하고 각 하위 아이콘에 음식 품질 글자를 표시합니다. (예시: 든든한에 "든", 덧없는에 "덧")'
 L["Options.ItemDisplay"] = "아이템 표시"
 L["Options.ItemDisplay.IconOnly"] = "아이콘만 표시"
 L["Options.ItemDisplay.IconOnlyDesc"] = "수량이 가장 많은 아이템 표시"
-L["Options.ItemDisplay.SubIcons"] = "하위 아이콘"
-L["Options.ItemDisplay.SubIconsDesc"] = "각 아이콘 아래에 클릭되는 다른 등급의 작은 아이템을 표시합니다"
 L["Options.ItemDisplay.Expanded"] = "확장"
 L["Options.ItemDisplay.ExpandedDesc"] = "다른 등급 아이템 아이콘을 원래 크기로 확장합니다"
 L["Options.ItemDisplay.Mode"] = "소모품 아이템 표시"
 L["Options.ItemDisplay.Mode.Desc"] =
     "복수의 등급이 있는 소모품 아이템(예: 다양한 영약 등급)의 표시 방식을 설정합니다."
-L["Options.SubIconSide"] = "방향"
 L["Options.SubIconSide.Bottom"] = "아래"
 L["Options.SubIconSide.Top"] = "위"
 L["Options.SubIconSide.Left"] = "왼쪽"
@@ -687,9 +667,6 @@ L["Options.PreferReusableRunes"] = "무한 증강 룬 우선"
 L["Options.PreferReusableRunes.Title"] = "무한 증강 룬 우선"
 L["Options.PreferReusableRunes.Desc"] =
     "무한 증강 룬이 있을 경우 그것만 표시합니다. 없을 경우엔 다른 룬을 표시합니다."
-L["Options.FeastAtPlayer"] = "내 위치에 잔칫상 깔기"
-L["Options.FeastAtPlayer.Desc"] =
-    "잔칫상 아이콘을 클릭하면 내 위치에 바로 깔립니다. 이 옵션을 끄면 깔 자리를 직접 찍어야 합니다."
 
 -- ============================================================================
 -- OPTIONS: DK RUNEFORGE PREFERENCES
@@ -852,8 +829,6 @@ L["Options.BuffTracking.MyBuffs"] = "내 버프만, 모든 사람에게"
 L["Options.BuffTracking.MyBuffs.Desc"] =
     "내 직업이 걸 수 있는 버프만 표시하되, 그룹 전체 적용 여부는 추적합니다."
 L["Options.BuffTracking.OnlyMine"] = "모든 버프, 나한테만"
-L["Options.BuffTracking.OnlyMine.Desc"] =
-    "모든 버프 유형을 표시하지만 나한테 있는지만을 확인합니다. 그룹은 세지 않습니다."
 L["Options.BuffTracking.SelfOnly"] = "내 버프만, 나한테만"
 L["Options.BuffTracking.SelfOnly.Desc"] =
     "내 직업이 걸 수 있는 버프만 표시하고 나한테 있는지만 확인합니다. 그룹 및 다른 사람에게 건 버프 수는 세지 않습니다."
@@ -951,14 +926,11 @@ L["CustomBuff.LineBreakHint"] = "(\\n을 사용해서 줄바꿈)"
 
 -- Custom buff dialog tabs
 L["CustomBuff.Tab.Buff"] = "버프"
-L["CustomBuff.Tab.Rules"] = "규칙"
-L["CustomBuff.Tab.Click"] = "클릭"
 
 -- Custom buff dialog section headers
 L["CustomBuff.Section.Track"] = "주문"
 L["CustomBuff.Section.ShowIcon"] = "디스플레이"
 L["CustomBuff.Section.Who"] = "캐릭터"
-L["CustomBuff.Section.Item"] = "필요 아이템"
 L["CustomBuff.Section.Where"] = "표시 위치"
 L["CustomBuff.Section.OnClick"] = "클릭 동작"
 
@@ -992,16 +964,11 @@ L["Class.Warrior"] = "전사"
 -- Custom buff fields
 L["CustomBuff.Spec"] = "전문화:"
 L["CustomBuff.Class"] = "직업:"
-L["CustomBuff.RequireItem.EquippedBags"] = "착용 중/소지품"
-L["CustomBuff.RequireItem.Equipped"] = "착용 중"
-L["CustomBuff.RequireItem.InBags"] = "소지품"
 L["CustomBuff.RequireItem.Hint"] = "아이템 ID - 없으면 숨김"
 L["CustomBuff.ItemCooldown"] = "쿨타임:"
 L["CustomBuff.ItemCooldown.Any"] = "모두"
 L["CustomBuff.ItemCooldown.OffCooldown"] = "쿨타임 아님"
 L["CustomBuff.ItemCooldown.OnCooldown"] = "쿨타임 상태"
-L["CustomBuff.RequireItem.Mode"] = "위치"
-L["CustomBuff.RequireItem.Disabled"] = "먼저 아이템 ID를 설정하세요."
 
 -- Bar glow options
 L["CustomBuff.BarGlow.WhenGlowing"] = "반짝일 때 감지"
@@ -1030,7 +997,6 @@ L["CustomBuff.Action.Desc"] =
     "이 버프 아이콘을 클릭했을 때의 동작을 설정합니다. 주문은 주문 시전, 아이템은 아이템 사용, 매크로는 매크로를 실행합니다."
 L["CustomBuff.Action.MacroHint"] = "예: /사용 item:12345\n/사용 13"
 L["CustomBuff.Action.SpellID"] = "주문 ID"
-L["CustomBuff.Action.ItemID"] = "아이템 ID"
 L["CustomBuff.Action.MacroText"] = "매크로"
 L["CustomBuff.Action.SpellHint"] = "추적한 주문과 다를 수 있습니다. 추적한 것이 버프고 시전은 어빌리티로 하는 경우입니다."
 

@@ -2,30 +2,57 @@ local _, ns = ...
 ---@class BR
 local BR = ns
 
--- Shared palette tokens (BR.Colors), unpacked once so the per-widget calls below
--- avoid re-indexing the palette table on every build.
-local BORDER_R, BORDER_G, BORDER_B = unpack(BR.Colors.Border)
-local ACCENT_R, ACCENT_G, ACCENT_B = unpack(BR.Colors.Accent)
+-- Every factory paints from BR.Theme through the shared surface helpers.
+local Theme = BR.Theme
+local CLEAR = BR.THEME_CLEAR
+local CreateSurface = BR.CreateSurface
+local PaintSurface = BR.PaintSurface
+local PaintStyled = BR.PaintStyled
+local CreateRing = BR.CreateRing
+local PaintRing = BR.PaintRing
+local PaintGradient = BR.PaintGradient
+local SetTextColor = BR.SetThemeTextColor
+local SetColorTexture = BR.SetThemeColorTexture
 
--- ============================================================================
--- UI COMPONENT FACTORY
--- ============================================================================
--- Reusable UI components for the options panel
+---@param isEnabled boolean
+---@param isPressed boolean
+---@param isHovered boolean
+---@return "normal"|"hover"|"pressed"|"disabled"
+local function PressState(isEnabled, isPressed, isHovered)
+    if not isEnabled then
+        return "disabled"
+    elseif isPressed then
+        return "pressed"
+    elseif isHovered then
+        return "hover"
+    end
+    return "normal"
+end
+
+---@param label table FontString
+---@param enabled boolean
+local function SetLabelEnabled(label, enabled)
+    SetTextColor(label, enabled and Theme.text or Theme.textDisabled)
+end
 
 -- ============================================================================
 -- TYPE DEFINITIONS
 -- ============================================================================
 
 ---@class ScrollableContainerConfig
----@field contentHeight? number Initial content height (default 600)
----@field scrollbarWidth? number Width reserved for scrollbar (default 24)
----@field width? number Explicit scroll-frame width. Required when nesting inside a parent larger than the scroll area (otherwise contentWidth is derived from parent:GetWidth() and overflows).
+---@field contentHeight? number Initial content height
+---@field scrollbarWidth? number
+---@field width? number Required inside a parent wider than the scroll area, or the content overflows
 
 ---@class VerticalLayoutConfig
----@field x? number Starting X position (default 0)
----@field y? number Starting Y position (default 0)
+---@field x? number Start position
+---@field y? number Start position
 
----@class ToggleConfig
+---@class RowConfig
+---@field holderWidth? number
+---@field labelWidth? number Truncates the label past this width
+
+---@class ToggleConfig : RowConfig
 ---@field disabledReason? string|fun(): string Shown on hover while the control is disabled
 ---@field label string
 ---@field checked? boolean
@@ -33,10 +60,7 @@ local ACCENT_R, ACCENT_G, ACCENT_B = unpack(BR.Colors.Accent)
 ---@field enabled? fun(): boolean
 ---@field onChange fun(checked: boolean)
 ---@field tooltip? TooltipText
----@field holderWidth? number Override for the holder width (default 200)
----@field labelWidth? number Cap label width and truncate beyond it
 
--- Lua stdlib locals (avoid repeated global lookups in hot paths)
 local floor, ceil, max, min = math.floor, math.ceil, math.max, math.min
 local tinsert = table.insert
 
@@ -47,13 +71,9 @@ local RefreshableComponents = BR.RefreshableComponents
 -- ============================================================================
 -- TEXT MEASUREMENT
 -- ============================================================================
--- Single hidden FontString reused for measuring text dimensions so widgets
--- can size themselves to their content. This is what makes the panel survive
--- font replacers / locale builds with longer strings.
---
--- Calls must be synchronous: each Measure* call configures and reads the
--- shared FontString within one function call. Do NOT save the FontString or
--- defer reads across event boundaries - the next caller will overwrite it.
+-- Widgets size themselves to measured text, so long locale strings and font replacers fit.
+-- All Measure* calls share one hidden FontString. Read it in the same call that sets it,
+-- because the next caller overwrites it.
 
 local _measurer
 local _measureFS
@@ -64,8 +84,7 @@ local function PrepareMeasurer(text, fontObject, width)
         _measureFS = _measurer:CreateFontString(nil, "BACKGROUND")
     end
     _measureFS:SetFontObject(fontObject or "GameFontHighlightSmall")
-    -- SetWidth gates whether GetStringHeight reports wrapped or single-line
-    -- height; pass 0 (or omit) for natural single-line measurement.
+    -- With a width of 0, GetStringHeight reports the single-line height.
     _measureFS:SetWidth(width or 0)
     _measureFS:SetText(text)
 end
@@ -94,12 +113,10 @@ local function MeasureWrappedHeight(text, fontObject, width)
     return ceil(_measureFS:GetStringHeight())
 end
 
----Compute a shared label width for a group of widgets that need to align
----vertically. Pass each widget's label text and the result as labelWidth so
----the column boundary is identical across the group.
----@param labels string[] List of label strings
----@param fontObject? string|table Font object (default "GameFontHighlightSmall")
----@param minWidth? number Floor for the returned width (default 70)
+---Pass the result as labelWidth to each widget of the group, so their columns align.
+---@param labels string[]
+---@param fontObject? string|table
+---@param minWidth? number Floor for the result
 ---@return number
 function Components.MeasureSharedLabelWidth(labels, fontObject, minWidth)
     local w = minWidth or 70
@@ -112,29 +129,135 @@ function Components.MeasureSharedLabelWidth(labels, fontObject, minWidth)
     return w
 end
 
+---@param explicit number? Used as is, so a column stays aligned. MeasureSharedLabelWidth gives one that fits
+---@param label string?
+---@param minWidth number
+---@param emptyWidth number The width with no label
+---@return number
+local function ResolveLabelWidth(explicit, label, minWidth, emptyWidth)
+    if explicit ~= nil then
+        return explicit
+    end
+    if label then
+        return max(minWidth, MeasureTextWidth(label, "GameFontHighlightSmall") + 4)
+    end
+    return emptyWidth
+end
+
 -- ============================================================================
 -- TOOLTIP UTILITIES
 -- ============================================================================
 
----Show a tooltip on a widget (title in white, optional description in grey)
----@param owner table Frame that owns the tooltip
----@param title string Tooltip title
----@param desc? string Optional description line
----@param anchor? string Anchor point (default "ANCHOR_RIGHT")
-local function ShowTooltip(owner, title, desc, anchor)
-    GameTooltip:SetOwner(owner, anchor or "ANCHOR_RIGHT")
-    GameTooltip:SetText(title, 1, 1, 1)
+-- With Theme.ownTooltip, the options UI shows its own tooltip frame in the theme colors.
+-- The game and every addon share GameTooltip, so the addon never restyles it.
+local OWN_TOOLTIP_MAX_WIDTH = 260
+local OWN_TOOLTIP_PAD = 8
+local OWN_TOOLTIP_ANCHORS = {
+    ANCHOR_TOP = { "BOTTOM", "TOP", 0, 4 },
+    ANCHOR_BOTTOM = { "TOP", "BOTTOM", 0, -4 },
+    ANCHOR_LEFT = { "BOTTOMRIGHT", "TOPLEFT", 0, 0 },
+    ANCHOR_RIGHT = { "BOTTOMLEFT", "TOPRIGHT", 0, 0 },
+}
+local ownTooltip
+local GAME_TOOLTIP_TITLE = { 1, 1, 1 }
+local GAME_TOOLTIP_DESC = { 0.7, 0.7, 0.7 }
+
+---True when the frame sits inside a panel or drawer of the options UI.
+---@param frame table
+---@return boolean
+local function IsOnOptionsSurface(frame)
+    while frame do
+        if frame._br_optionsSurface then
+            return true
+        end
+        frame = frame:GetParent()
+    end
+    return false
+end
+
+local function ShowOwnTooltip(owner, title, desc, anchor)
+    if not ownTooltip then
+        local style = Theme.tooltip
+        ownTooltip = CreateFrame("Frame", nil, UIParent)
+        ownTooltip:SetFrameStrata("TOOLTIP")
+        ownTooltip:SetClampedToScreen(true)
+        PaintSurface(CreateSurface(ownTooltip), style)
+        ownTooltip.title = ownTooltip:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+        ownTooltip.title:SetPoint("TOPLEFT", OWN_TOOLTIP_PAD, -OWN_TOOLTIP_PAD)
+        ownTooltip.title:SetJustifyH("LEFT")
+        SetTextColor(ownTooltip.title, style.title)
+        ownTooltip.desc = ownTooltip:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        ownTooltip.desc:SetPoint("TOPLEFT", ownTooltip.title, "BOTTOMLEFT", 0, -4)
+        ownTooltip.desc:SetJustifyH("LEFT")
+        ownTooltip.desc:SetWordWrap(true)
+        SetTextColor(ownTooltip.desc, style.desc)
+        -- A hidden owner sends no OnLeave. OnUpdate runs only while the tooltip shows.
+        ownTooltip:SetScript("OnUpdate", function(self)
+            local tipOwner = self.owner
+            if not tipOwner or not tipOwner:IsVisible() then
+                self:Hide()
+            end
+        end)
+        ownTooltip:SetScript("OnHide", function(self)
+            self.owner = nil
+        end)
+    end
+    local tip = ownTooltip
+    tip.owner = owner
+    tip.title:SetWidth(0)
+    tip.title:SetText(title)
+    local width = min(ceil(tip.title:GetStringWidth()), OWN_TOOLTIP_MAX_WIDTH)
+    tip.title:SetWidth(width)
+    local height = ceil(tip.title:GetStringHeight())
     if desc then
-        GameTooltip:AddLine(desc, 0.7, 0.7, 0.7, true)
+        tip.desc:SetWidth(0)
+        tip.desc:SetText(desc)
+        width = max(width, min(ceil(tip.desc:GetStringWidth()), OWN_TOOLTIP_MAX_WIDTH))
+        tip.title:SetWidth(width)
+        tip.desc:SetWidth(width)
+        tip.desc:Show()
+        height = ceil(tip.title:GetStringHeight()) + 4 + ceil(tip.desc:GetStringHeight())
+    else
+        tip.desc:Hide()
+    end
+    tip:SetSize(width + OWN_TOOLTIP_PAD * 2, height + OWN_TOOLTIP_PAD * 2)
+    local spec = OWN_TOOLTIP_ANCHORS[anchor or "ANCHOR_RIGHT"] or OWN_TOOLTIP_ANCHORS.ANCHOR_RIGHT
+    tip:ClearAllPoints()
+    tip:SetPoint(spec[1], owner, spec[2], spec[3], spec[4])
+    tip:Show()
+end
+
+---@param owner table
+---@param title string
+---@param desc? string|fun(): string A function runs at each show
+---@param anchor? string
+---@param titled? boolean GameTooltip shows the title in the title color and the description in the text color
+local function ShowTooltip(owner, title, desc, anchor, titled)
+    if type(desc) == "function" then
+        desc = desc()
+    end
+    if Theme.ownTooltip and IsOnOptionsSurface(owner) then
+        ShowOwnTooltip(owner, title, desc, anchor)
+        return
+    end
+    local titleColor = titled and Theme.title or GAME_TOOLTIP_TITLE
+    local descColor = titled and Theme.text or GAME_TOOLTIP_DESC
+    GameTooltip:SetOwner(owner, anchor or "ANCHOR_RIGHT")
+    GameTooltip:SetText(title, titleColor[1], titleColor[2], titleColor[3])
+    if desc then
+        GameTooltip:AddLine(desc, descColor[1], descColor[2], descColor[3], true)
     end
     GameTooltip:Show()
 end
 
 local function HideTooltip()
+    if ownTooltip then
+        ownTooltip:Hide()
+    end
     GameTooltip:Hide()
 end
 
----Setup tooltip on a widget using SetScript (replaces existing OnEnter/OnLeave)
+---Replaces the OnEnter and OnLeave scripts of the widget.
 local function SetupTooltip(widget, tooltipTitle, tooltipDesc, anchor)
     widget:SetScript("OnEnter", function(self)
         ShowTooltip(self, tooltipTitle, tooltipDesc, anchor)
@@ -142,7 +265,7 @@ local function SetupTooltip(widget, tooltipTitle, tooltipDesc, anchor)
     widget:SetScript("OnLeave", HideTooltip)
 end
 
----Setup tooltip on a widget using HookScript (chains with existing OnEnter/OnLeave)
+---Keeps the OnEnter and OnLeave scripts of the widget.
 local function HookTooltip(widget, tooltipTitle, tooltipDesc, anchor)
     widget:HookScript("OnEnter", function(self)
         ShowTooltip(self, tooltipTitle, tooltipDesc, anchor)
@@ -152,11 +275,19 @@ end
 
 BR.ShowTooltip = ShowTooltip
 BR.HideTooltip = HideTooltip
+
+---A GameTooltip that a frame outside the options UI owns stays.
+function BR.HideOptionsTooltip()
+    if ownTooltip then
+        ownTooltip:Hide()
+    end
+    if IsOnOptionsSurface(GameTooltip:GetOwner()) then
+        GameTooltip:Hide()
+    end
+end
 BR.SetupTooltip = SetupTooltip
 BR.HookTooltip = HookTooltip
 
----Resolve a disabled-reason value: reasons can be static strings or getters
----(for messages that depend on current state).
 ---@param reason string|fun(): string
 ---@return string
 local function ResolveDisabledReason(reason)
@@ -166,31 +297,31 @@ local function ResolveDisabledReason(reason)
     return reason
 end
 
----Attach an explanatory hover tooltip that appears only while a control is
----disabled, telling the user WHY it is disabled and where to change that.
----Disabled controls must never be mute: a greyed-out widget with no reason
----reads as broken. Pass the same predicate that drives the control's
----`enabled` state.
----@param holder table Component holder frame (hover target)
----@param isEnabledFn fun(): boolean Predicate driving the control's enabled state
----@param reason string|fun(): string Why the control is disabled and how to enable it
+---Shows the reason on hover while the control is disabled.
+---@param holder table
+---@param isEnabledFn fun(): boolean The same predicate that drives the enabled state of the control
+---@param reason string|fun(): string Why the control is disabled and where to change that
 function Components.AttachDisabledReason(holder, isEnabledFn, reason)
-    -- Always anchored to the holder, so the tooltip does not move while the
-    -- cursor crosses the parts of the control.
+    -- The tooltip anchors to the holder, so it stays still while the cursor crosses the parts.
+    local reasonShown = false
     local function showReason()
         if isEnabledFn() then
             return
         end
         ShowTooltip(holder, L["Component.DisabledReason.Title"], ResolveDisabledReason(reason), "ANCHOR_TOP")
+        reasonShown = true
+    end
+    -- The control can turn enabled while the reason shows, so the hide does not ask isEnabledFn.
+    local function hideReason()
+        if reasonShown then
+            reasonShown = false
+            HideTooltip()
+        end
     end
 
     holder:EnableMouse(true)
     holder:HookScript("OnEnter", showReason)
-    holder:HookScript("OnLeave", function()
-        if not isEnabledFn() then
-            HideTooltip()
-        end
-    end)
+    holder:HookScript("OnLeave", hideReason)
 
     -- A part that takes the mouse (a value box, a slider thumb, a label with its
     -- own tooltip) hides the holder from the cursor. Its own tooltip runs first,
@@ -199,12 +330,14 @@ function Components.AttachDisabledReason(holder, isEnabledFn, reason)
         for _, child in ipairs({ frame:GetChildren() }) do
             if child:IsMouseEnabled() then
                 child:HookScript("OnEnter", showReason)
+                child:HookScript("OnLeave", hideReason)
             end
             hookParts(child)
         end
         for _, region in ipairs({ frame:GetRegions() }) do
             if region.IsMouseEnabled and region.HookScript and region:IsMouseEnabled() then
                 region:HookScript("OnEnter", showReason)
+                region:HookScript("OnLeave", hideReason)
             end
         end
     end
@@ -215,40 +348,17 @@ end
 -- BUTTON
 -- ============================================================================
 
-local ButtonColors = {
-    bg = { 0.15, 0.15, 0.15, 1 },
-    bgHover = { 0.22, 0.22, 0.22, 1 },
-    bgPressed = { 0.12, 0.12, 0.12, 1 },
-    border = BR.Colors.Border,
-    borderHover = { 0.5, 0.5, 0.5, 1 },
-    borderPressed = BR.Colors.Accent,
-    borderDisabled = { 0.25, 0.25, 0.25, 1 },
-    text = { 1, 1, 1, 1 },
-    textDisabled = { 0.5, 0.5, 0.5, 1 },
-}
-
----Create a modern flat-style button with dark background and thin border
 ---@param parent Frame
 ---@param text string
 ---@param onClick? function
----@param tooltip? TooltipText Optional tooltip configuration
----@param colorOverrides? table Partial color table to override defaults (same keys as ButtonColors)
+---@param tooltip? TooltipText
+---@param styles? table<string, ThemeStyle> Theme.button by default
 ---@return table
-function BR.CreateButton(parent, text, onClick, tooltip, colorOverrides)
-    local colors = ButtonColors
-    if colorOverrides then
-        colors = {}
-        for k, v in pairs(ButtonColors) do
-            colors[k] = colorOverrides[k] or v
-        end
-    end
+function BR.CreateButton(parent, text, onClick, tooltip, styles)
+    styles = styles or Theme.button
 
-    local btn = CreateFrame("Button", nil, parent, "BackdropTemplate")
-    btn:SetBackdrop({
-        bgFile = "Interface\\Buttons\\WHITE8x8",
-        edgeFile = "Interface\\Buttons\\WHITE8x8",
-        edgeSize = 1,
-    })
+    local btn = CreateFrame("Button", nil, parent)
+    local surface = CreateSurface(btn)
     local btnText = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     btnText:SetPoint("CENTER", 0, 0)
     btnText:SetText(text)
@@ -262,23 +372,7 @@ function BR.CreateButton(parent, text, onClick, tooltip, colorOverrides)
     local isHovered = false
 
     local function UpdateVisual()
-        if not isEnabled then
-            btn:SetBackdropColor(unpack(colors.bg))
-            btn:SetBackdropBorderColor(unpack(colors.borderDisabled))
-            btnText:SetTextColor(unpack(colors.textDisabled))
-        elseif isPressed then
-            btn:SetBackdropColor(unpack(colors.bgPressed))
-            btn:SetBackdropBorderColor(unpack(colors.borderPressed))
-            btnText:SetTextColor(unpack(colors.text))
-        elseif isHovered then
-            btn:SetBackdropColor(unpack(colors.bgHover))
-            btn:SetBackdropBorderColor(unpack(colors.borderHover))
-            btnText:SetTextColor(unpack(colors.text))
-        else
-            btn:SetBackdropColor(unpack(colors.bg))
-            btn:SetBackdropBorderColor(unpack(colors.border))
-            btnText:SetTextColor(unpack(colors.text))
-        end
+        PaintStyled(surface, btnText, styles[PressState(isEnabled, isPressed, isHovered)])
     end
 
     UpdateVisual()
@@ -319,6 +413,12 @@ function BR.CreateButton(parent, text, onClick, tooltip, colorOverrides)
         UpdateVisual()
     end)
 
+    -- A click can hide the button under the cursor, and then OnLeave does not fire.
+    btn:HookScript("OnHide", function()
+        isHovered, isPressed = false, false
+        UpdateVisual()
+    end)
+
     btn:SetScript("OnClick", function()
         if isEnabled and onClick then
             onClick(btn)
@@ -342,20 +442,20 @@ function BR.CreateButton(parent, text, onClick, tooltip, colorOverrides)
         else
             self:Disable()
         end
+        -- A disabled button can miss OnLeave, so the hover and press flags can go stale.
+        isHovered = enabled and self:IsMouseOver()
+        isPressed = isPressed and isHovered
         UpdateVisual()
     end
 
-    -- Disabled buttons explain themselves on hover. Requires motion scripts
-    -- while disabled: Button:Disable() otherwise stops OnEnter from firing.
-    ---@param reason string|fun(): string Why the button is disabled and how to enable it
+    -- A disabled Button fires no OnEnter without motion scripts while disabled.
+    ---@param reason string|fun(): string Why the button is disabled and where to change that
     function btn:SetDisabledReason(reason)
         btn._disabledReason = reason
         btn:SetMotionScriptsWhileDisabled(true)
     end
 
-    -- Opt this button into the OnShow refresh pattern: enabledFn is re-evaluated
-    -- by Components.RefreshAll() and applied via :SetEnabled. Use this instead
-    -- of imperative :SetEnabled cascades hooked to other widgets' OnClick.
+    -- Components.RefreshAll() applies enabledFn again.
     function btn:BindEnabled(enabledFn)
         btn._enabledGetter = enabledFn
         btn:SetEnabled(enabledFn() and true or false)
@@ -376,99 +476,145 @@ end
 
 ---@class ComponentConfig
 ---@field disabledReason? string|fun(): string Shown on hover while the control is disabled: why, and where to change it
----@field inherited? fun(): boolean True while the value follows the Defaults page: a disabled control keeps the value readable
+---@field inherited? fun(): boolean True while the value follows the Defaults page: a disabled control keeps the value
+---readable
 ---@class SliderConfig : ComponentConfig
----@field label string Display label for the slider
----@field min number Minimum value
----@field max number Maximum value
----@field step? number Step increment (default 1)
----@field value? number Initial value (deprecated: prefer get)
----@field get? fun(): number Getter for initial value and refresh (preferred over value)
----@field enabled? fun(): boolean Getter for enabled state, evaluated on Refresh()
----@field suffix? string Value suffix (e.g., "px", "%")
----@field formatValue? fun(val: number): string Custom value formatter (overrides suffix)
----@field onChange fun(val: number) Callback when value changes
----@field tooltip? TooltipText Tooltip shown on hover
----@field labelWidth? number Width of label (default 70)
----@field sliderWidth? number Width of slider (default 100)
+---@field label string
+---@field min number
+---@field max number
+---@field step? number
+---@field value? number Deprecated, use get
+---@field get? fun(): number Read at build and on Refresh()
+---@field enabled? fun(): boolean Read on Refresh()
+---@field suffix? string For example "px" or "%"
+---@field formatValue? fun(val: number): string Overrides suffix
+---@field onChange fun(val: number)
+---@field tooltip? TooltipText
+---@field labelWidth? number
+---@field sliderWidth? number
 
 ---@class DirectionButtonsConfig : ComponentConfig
----@field label? string Optional label (default "Direction:")
----@field selected? string Initial direction (deprecated: prefer get)
----@field get? fun(): string Getter for initial value and refresh (preferred over selected)
----@field enabled? fun(): boolean Getter for enabled state, evaluated on Refresh()
----@field onChange fun(dir: string) Callback when direction changes
----@field width? number Dropdown width (default 90)
----@field labelWidth? number Label width (default 70)
+---@field label? string
+---@field selected? string Deprecated, use get
+---@field get? fun(): string Read at build and on Refresh()
+---@field enabled? fun(): boolean Read on Refresh()
+---@field onChange fun(dir: string)
+---@field width? number Dropdown width
+---@field labelWidth? number
 
 local panelEditBoxes = nil ---@type table[]?
 
-local SliderColors = {
-    track = { 0.2, 0.2, 0.2, 1 },
-    trackFill = { 0.6, 0.5, 0.1, 1 },
-    trackDisabled = { 0.15, 0.15, 0.15, 1 },
-    thumb = { 0.4, 0.4, 0.4, 1 },
-    thumbHover = BR.Colors.Accent,
-    thumbDisabled = { 0.25, 0.25, 0.25, 1 },
-    text = { 1, 1, 1, 1 },
-    textDisabled = { 0.5, 0.5, 0.5, 1 },
-}
+---Adds container:SetBoxEnabled(enabled) and container:SetBoxTextColor(color).
+---@param container table
+---@param editBox table
+local function DecorateEditBox(container, editBox)
+    local styles = Theme.editBox
+    local surface = CreateSurface(container)
+    local ring = CreateRing(container, "BACKGROUND", -4, 1, true)
+    local isHovered, isFocused, isEnabled = false, false, true
+    local textColor
 
-local TextInputColors = {
-    bg = { 0.08, 0.08, 0.08, 0.9 },
-    bgFocused = { 0.1, 0.1, 0.1, 0.95 },
-    border = BR.Colors.Border,
-    borderFocused = BR.Colors.Accent,
-}
+    local function Paint()
+        local style = styles.normal
+        if not isEnabled then
+            style = styles.disabled
+        elseif isFocused then
+            style = styles.focus
+        elseif isHovered then
+            style = styles.hover
+        end
+        PaintSurface(surface, style)
+        PaintRing(ring, style.ring)
+        local text = isEnabled and textColor or style.text --[[@as number[] ]]
+        SetTextColor(editBox, text)
+    end
 
----Style any EditBox with dark flat UI (dark bg, gray border, gold focus highlight).
----Wraps the EditBox in a BackdropTemplate container. Caller must set size and position on the returned container.
+    editBox:HookScript("OnEnter", function()
+        isHovered = true
+        Paint()
+    end)
+    editBox:HookScript("OnLeave", function()
+        isHovered = false
+        Paint()
+    end)
+    editBox:HookScript("OnEditFocusGained", function()
+        isFocused = true
+        Paint()
+    end)
+    editBox:HookScript("OnEditFocusLost", function()
+        isFocused = false
+        Paint()
+    end)
+    local cursor = styles.cursor
+    if cursor and editBox.SetCursorColor then
+        editBox:SetCursorColor(cursor[1], cursor[2], cursor[3])
+    end
+
+    function container:SetBoxEnabled(enabled)
+        isEnabled = enabled
+        Paint()
+    end
+    function container:SetBoxTextColor(color)
+        textColor = color
+        Paint()
+    end
+    Paint()
+end
+
+---Wrap an EditBox in a themed container. Caller must set size and position on the returned container.
 ---@param editBox table The EditBox to style
----@return table container The backdrop container frame
+---@return table container
 local function StyleEditBox(editBox)
-    local colors = TextInputColors
-    local parent = editBox:GetParent()
-
-    local container = CreateFrame("Frame", nil, parent, "BackdropTemplate")
-    container:SetBackdrop({
-        bgFile = "Interface\\Buttons\\WHITE8x8",
-        edgeFile = "Interface\\Buttons\\WHITE8x8",
-        edgeSize = 1,
-    })
-    container:SetBackdropColor(unpack(colors.bg))
-    container:SetBackdropBorderColor(unpack(colors.border))
-
+    local container = CreateFrame("Frame", nil, editBox:GetParent())
     editBox:SetParent(container)
     editBox:ClearAllPoints()
     editBox:SetPoint("TOPLEFT", 4, -2)
     editBox:SetPoint("BOTTOMRIGHT", -4, 2)
-    editBox:SetTextColor(1, 1, 1, 1)
-
-    editBox:HookScript("OnEditFocusGained", function()
-        container:SetBackdropColor(unpack(colors.bgFocused))
-        container:SetBackdropBorderColor(unpack(colors.borderFocused))
-    end)
-
-    editBox:HookScript("OnEditFocusLost", function()
-        container:SetBackdropColor(unpack(colors.bg))
-        container:SetBackdropBorderColor(unpack(colors.border))
-    end)
-
+    DecorateEditBox(container, editBox)
     editBox:HookScript("OnEscapePressed", function(self)
         self:ClearFocus()
     end)
-
     return container
 end
 
 BR.StyleEditBox = StyleEditBox
 
----Create a modern flat-style slider with thin track and small thumb
----@param parent table Parent frame
----@param config SliderConfig Configuration table
----@return table holder Frame containing slider with .slider, .valueText, .SetValue(v), .GetValue()
+---The track, fill and thumb textures keep their anchors, so the thumb position math holds.
+---@return fun(state: "normal"|"hover"|"drag"|"disabled") paint
+local function DecorateSlider(trackBg, trackFill, thumbTex)
+    local trackEdge = trackBg:GetParent():CreateTexture(nil, "BACKGROUND", nil, -1)
+    trackEdge:SetPoint("TOPLEFT", trackBg, "TOPLEFT", -1, 1)
+    trackEdge:SetPoint("BOTTOMRIGHT", trackBg, "BOTTOMRIGHT", 1, -1)
+    local trackShade = trackBg:GetParent():CreateTexture(nil, "BACKGROUND", nil, 1)
+    trackShade:SetPoint("TOPLEFT", trackBg, "TOPLEFT", 0, 0)
+    trackShade:SetPoint("TOPRIGHT", trackBg, "TOPRIGHT", 0, 0)
+    trackShade:SetHeight(1)
+
+    local fillLine = trackFill:GetParent():CreateTexture(nil, "ARTWORK", nil, 1)
+    fillLine:SetPoint("TOPLEFT", trackFill, "TOPLEFT", 0, 0)
+    fillLine:SetPoint("TOPRIGHT", trackFill, "TOPRIGHT", 0, 0)
+    fillLine:SetHeight(1)
+
+    local knob = thumbTex:GetParent():CreateTexture(nil, "OVERLAY", nil, 1)
+    knob:SetPoint("TOPLEFT", 1, -1)
+    knob:SetPoint("BOTTOMRIGHT", -1, 1)
+
+    return function(state)
+        local s = Theme.slider[state]
+        SetColorTexture(trackEdge, s.trackEdge)
+        PaintGradient(trackBg, "VERTICAL", s.trackBottom, s.trackTop)
+        SetColorTexture(trackShade, s.trackShade)
+        PaintGradient(trackFill, "HORIZONTAL", s.fillLeft, s.fillRight)
+        SetColorTexture(fillLine, s.fillLine)
+        SetColorTexture(thumbTex, s.thumb)
+        PaintGradient(knob, "VERTICAL", s.knobBottom, s.knobTop)
+    end
+end
+
+---@param parent table
+---@param config SliderConfig
+---@return table holder With .slider, .valueText, .SetValue(v), .GetValue()
 function Components.Slider(parent, config)
-    local colors = SliderColors
     local sliderWidth = config.sliderWidth or 100
     local step = config.step or 1
     local suffix = config.suffix or ""
@@ -483,22 +629,9 @@ function Components.Slider(parent, config)
     local THUMB_WIDTH = 8
     local THUMB_HEIGHT = 14
 
-    -- Label width: explicit labelWidth is treated as a HARD target so columns
-    -- of sliders stay aligned (label clips/extends past the boundary if too
-    -- long; the caller is responsible for picking a value that fits - see
-    -- AppearanceGrid for the measurement-based pattern). Omitting labelWidth
-    -- falls back to auto-grow for ad-hoc usage.
-    local labelWidth
-    if config.labelWidth ~= nil then
-        labelWidth = config.labelWidth
-    elseif config.label then
-        labelWidth = max(70, MeasureTextWidth(config.label, "GameFontHighlightSmall") + 4)
-    else
-        labelWidth = 0
-    end
+    local labelWidth = ResolveLabelWidth(config.labelWidth, config.label, 70, 0)
 
-    -- Auto-grow value box: measure widest displayText(min..max). Without this,
-    -- 4-digit numbers or "%" strings overflow the 40-wide button at bigger fonts.
+    -- At a larger font, a 4-digit value or a "%" suffix overflows the minimum width.
     local minValW = MeasureTextWidth(displayText(config.min or 0), "GameFontHighlightSmall")
     local maxValW = MeasureTextWidth(displayText(config.max or 0), "GameFontHighlightSmall")
     local valueWidth = max(40, max(minValW, maxValW) + 8)
@@ -515,6 +648,7 @@ function Components.Slider(parent, config)
         label:SetText(config.label)
     end
     holder.label = label
+    SetTextColor(label, Theme.text)
 
     local sliderFrame = CreateFrame("Frame", nil, holder)
     sliderFrame:SetPoint("LEFT", label, "RIGHT", 5, 0)
@@ -525,13 +659,11 @@ function Components.Slider(parent, config)
     trackBg:SetHeight(TRACK_HEIGHT)
     trackBg:SetPoint("LEFT", 0, 0)
     trackBg:SetPoint("RIGHT", 0, 0)
-    trackBg:SetColorTexture(unpack(colors.track))
     sliderFrame.trackBg = trackBg
 
     local trackFill = sliderFrame:CreateTexture(nil, "ARTWORK")
     trackFill:SetHeight(TRACK_HEIGHT)
     trackFill:SetPoint("LEFT", trackBg, "LEFT", 0, 0)
-    trackFill:SetColorTexture(unpack(colors.trackFill))
     sliderFrame.trackFill = trackFill
 
     local thumb = CreateFrame("Button", nil, sliderFrame)
@@ -540,7 +672,6 @@ function Components.Slider(parent, config)
 
     local thumbTex = thumb:CreateTexture(nil, "OVERLAY")
     thumbTex:SetAllPoints()
-    thumbTex:SetColorTexture(unpack(colors.thumb))
     thumb.tex = thumbTex
 
     local currentValue = config.get and config.get() or config.value or config.min
@@ -548,7 +679,9 @@ function Components.Slider(parent, config)
     local isDragging = false
     local isThumbHovered = false
 
-    -- Clickable value display button (declared early for event handlers)
+    local paintSlider = DecorateSlider(trackBg, trackFill, thumbTex)
+    local valueColor = Theme.text
+
     local valueBtn = CreateFrame("Button", nil, holder)
     valueBtn:SetPoint("LEFT", sliderFrame, "RIGHT", 6, 0)
     valueBtn:SetSize(valueWidth, 16)
@@ -573,7 +706,7 @@ function Components.Slider(parent, config)
         local pct = pos / (sliderWidth - THUMB_WIDTH)
         pct = max(0, min(1, pct))
         local val = config.min + pct * (config.max - config.min)
-        -- Snap to nearest multiple of step (aligned to 0, not min)
+        -- Steps align to 0, not to min.
         val = floor(val / step + 0.5) * step
         return max(config.min, min(config.max, val))
     end
@@ -585,19 +718,16 @@ function Components.Slider(parent, config)
     end
 
     local function UpdateVisual()
+        local state = "normal"
         if not isEnabled then
-            thumbTex:SetColorTexture(unpack(colors.thumbDisabled))
-            trackBg:SetColorTexture(unpack(colors.trackDisabled))
-            trackFill:SetColorTexture(0.3, 0.25, 0.05, 1)
-        elseif isThumbHovered or isDragging then
-            thumbTex:SetColorTexture(unpack(colors.thumbHover))
-            trackBg:SetColorTexture(unpack(colors.track))
-            trackFill:SetColorTexture(unpack(colors.trackFill))
-        else
-            thumbTex:SetColorTexture(unpack(colors.thumb))
-            trackBg:SetColorTexture(unpack(colors.track))
-            trackFill:SetColorTexture(unpack(colors.trackFill))
+            state = "disabled"
+        elseif isDragging then
+            state = "drag"
+        elseif isThumbHovered then
+            state = "hover"
         end
+        paintSlider(state)
+        SetTextColor(valueText, isEnabled and isDragging and Theme.slider.valueDrag or valueColor)
         UpdateThumbPosition()
     end
 
@@ -649,9 +779,9 @@ function Components.Slider(parent, config)
             local newVal = PositionToValue(localX)
             currentValue = newVal
             valueText:SetText(displayText(currentValue))
+            isDragging = true
             UpdateVisual()
             config.onChange(floor(currentValue))
-            isDragging = true
         end
     end)
 
@@ -681,17 +811,16 @@ function Components.Slider(parent, config)
         valueBtn:Show()
     end)
 
-    editBox:SetScript("OnEscapePressed", function()
+    editBox:HookScript("OnEscapePressed", function()
         editContainer:Hide()
         valueBtn:Show()
     end)
 
-    editBox:SetScript("OnEditFocusLost", function()
+    editBox:HookScript("OnEditFocusLost", function()
         editContainer:Hide()
         valueBtn:Show()
     end)
 
-    -- Track editbox for focus cleanup on panel hide
     if panelEditBoxes then
         tinsert(panelEditBoxes, editBox)
     end
@@ -705,15 +834,14 @@ function Components.Slider(parent, config)
     end)
     SetupTooltip(valueBtn, L["Component.AdjustValue"], L["Component.AdjustValue.ClickHint"], "ANCHOR_TOP")
 
-    -- Hover tooltip (on all interactive children, chained with existing scripts)
     local clickHint = L["Component.AdjustValue.ClickHint"]
     if config.tooltip then
         local title = config.tooltip.title
         local desc = config.tooltip.desc
-        local fullDesc = desc and (desc .. "\n\n" .. clickHint) or clickHint
         holder:EnableMouse(true)
         local function showTip()
-            ShowTooltip(holder, title, fullDesc, "ANCHOR_TOP")
+            local text = type(desc) == "function" and desc() or desc
+            ShowTooltip(holder, title, text and (text .. "\n\n" .. clickHint) or clickHint, "ANCHOR_TOP")
         end
         local function hideTip()
             HideTooltip()
@@ -750,15 +878,13 @@ function Components.Slider(parent, config)
 
     function holder:SetEnabled(enabled)
         isEnabled = enabled
-        local color = enabled and 1 or 0.5
-        label:SetTextColor(color, color, color)
+        SetLabelEnabled(label, enabled)
         -- An inherited value is real and applies, so it stays readable.
-        local valueColor = (enabled or (config.inherited and config.inherited())) and 1 or 0.5
-        valueText:SetTextColor(valueColor, valueColor, valueColor)
+        local readable = enabled or (config.inherited and config.inherited())
+        valueColor = readable and Theme.text or Theme.textDisabled
         UpdateVisual()
     end
 
-    -- Refresh method for OnShow pattern (re-reads value and enabled state from DB)
     function holder:Refresh()
         if config.get then
             currentValue = config.get()
@@ -781,44 +907,22 @@ function Components.Slider(parent, config)
     return holder
 end
 
-local CheckboxColors = {
-    bg = { 0.12, 0.12, 0.12, 1 },
-    bgHover = { 0.16, 0.16, 0.16, 1 },
-    bgChecked = { 0.15, 0.13, 0.08, 1 },
-    border = BR.Colors.Border,
-    borderHover = { 0.45, 0.45, 0.45, 1 },
-    borderChecked = { 0.6, 0.5, 0.2, 1 },
-    borderDisabled = { 0.2, 0.2, 0.2, 1 },
-    checkmark = BR.Colors.AccentMuted,
-    checkmarkDisabled = { 0.5, 0.42, 0.1, 1 },
-    text = { 1, 1, 1, 1 },
-    textDisabled = { 0.5, 0.5, 0.5, 1 },
-}
-
----Create the core checkbox button frame (reusable by Checkbox component)
----@param parent table Parent frame
----@param initialChecked boolean Initial checked state
----@param onChange fun(checked: boolean) Callback when state changes
----@return table cb Checkbox button with .SetChecked(v), .GetChecked(), .SetHovered(v), .SetEnabled(v)
+---@param parent table
+---@param initialChecked boolean
+---@param onChange fun(checked: boolean)
+---@return table cb With .SetChecked(v), .GetChecked(), .SetHovered(v), .SetEnabled(v)
 local function CreateCheckboxCore(parent, initialChecked, onChange)
-    local colors = CheckboxColors
-    local CHECKBOX_SIZE = 16 -- Match icon size for alignment
+    local styles = Theme.checkbox
+    local CHECKBOX_SIZE = 16 -- Matches the icon size of Checkbox.
 
-    local cb = CreateFrame("Button", nil, parent, "BackdropTemplate")
+    local cb = CreateFrame("Button", nil, parent)
     cb:SetSize(CHECKBOX_SIZE, CHECKBOX_SIZE)
-    cb:SetBackdrop({
-        bgFile = "Interface\\Buttons\\WHITE8x8",
-        edgeFile = "Interface\\Buttons\\WHITE8x8",
-        edgeSize = 1,
-    })
-    cb:SetBackdropColor(unpack(colors.bg))
-    cb:SetBackdropBorderColor(unpack(colors.border))
+    local surface = CreateSurface(cb)
 
     local checkmark = cb:CreateTexture(nil, "ARTWORK")
     checkmark:SetPoint("CENTER", 0, 0)
     checkmark:SetSize(CHECKBOX_SIZE + 4, CHECKBOX_SIZE + 4)
     checkmark:SetTexture("Interface\\Buttons\\UI-CheckBox-Check")
-    checkmark:SetVertexColor(unpack(colors.checkmark))
     checkmark:Hide()
     cb.checkmark = checkmark
 
@@ -827,31 +931,18 @@ local function CreateCheckboxCore(parent, initialChecked, onChange)
     local isHovered = false
 
     local function UpdateVisual()
-        if isChecked then
-            checkmark:Show()
-        else
-            checkmark:Hide()
-        end
-
+        local style
         if not isEnabled then
-            cb:SetBackdropBorderColor(unpack(colors.borderDisabled))
-            cb:SetBackdropColor(0.08, 0.08, 0.08, 1)
-            checkmark:SetVertexColor(unpack(colors.checkmarkDisabled))
-        elseif isChecked and isHovered then
-            cb:SetBackdropBorderColor(unpack(colors.borderHover))
-            cb:SetBackdropColor(unpack(colors.bgHover))
-            checkmark:SetVertexColor(unpack(colors.checkmark))
+            style = isChecked and styles.disabledChecked or styles.disabled
         elseif isChecked then
-            cb:SetBackdropBorderColor(unpack(colors.borderChecked))
-            cb:SetBackdropColor(unpack(colors.bgChecked))
-            checkmark:SetVertexColor(unpack(colors.checkmark))
-        elseif isHovered then
-            cb:SetBackdropBorderColor(unpack(colors.borderHover))
-            cb:SetBackdropColor(unpack(colors.bgHover))
+            style = isHovered and styles.checkedHover or styles.checked
         else
-            cb:SetBackdropBorderColor(unpack(colors.border))
-            cb:SetBackdropColor(unpack(colors.bg))
+            style = isHovered and styles.hover or styles.normal
         end
+        PaintSurface(surface, style)
+        local mark = style.mark --[[@as number[] ]]
+        checkmark:SetVertexColor(mark[1], mark[2], mark[3], mark[4] or 1)
+        checkmark:SetShown(isChecked)
     end
 
     cb:SetScript("OnEnter", function()
@@ -901,42 +992,56 @@ local function CreateCheckboxCore(parent, initialChecked, onChange)
     return cb
 end
 
----@class CheckboxConfig : ComponentConfig
----@field label string Display label
----@field checked? boolean Initial checked state (deprecated: prefer get)
----@field get? fun(): boolean Getter for initial value and refresh (preferred over checked)
----@field enabled? fun(): boolean Getter for enabled state, evaluated on Refresh()
----@field tooltip? TooltipText Tooltip shown on hover
----@field onChange fun(checked: boolean) Callback when checked state changes
----@field icons? number[] Optional texture ID(s) to show between checkbox and label
----@field infoTooltip? TooltipText Optional info icon tooltip
----@field warningTooltip? TooltipText Optional warning icon tooltip
----@field onRightClick? fun() Optional right-click callback (wired on all interactive children)
----@field labelFont? string Font object name for the label (default "GameFontHighlightSmall")
----@field holderWidth? number Override for the holder width (default 200)
----@field labelWidth? number Cap label width and truncate beyond it
+---A fixed width keeps holder.right one column across rows, for widgets that callers anchor there.
+---@param config RowConfig
+---@return table holder
+---@return number width
+local function CreateRow(parent, config)
+    local width = config.holderWidth or 200
+    local holder = CreateFrame("Frame", nil, parent)
+    holder:SetSize(width, 20)
+    return holder, width
+end
 
----Create a modern flat-style checkbox with label and optional icons/tooltip
----@param parent table Parent frame
----@param config CheckboxConfig Configuration table
----@return table holder Frame containing checkbox with .checkbox, .SetChecked(v), .GetChecked()
+---Truncate the label at config.labelWidth. The label also stops at `space`, the width before
+---holder.right, where the caller anchors other widgets.
+---@param config RowConfig
+---@param space number
+local function FitRowLabel(label, config, space)
+    if config.labelWidth ~= nil then
+        label:SetWidth(max(0, min(config.labelWidth, space)))
+        label:SetJustifyH("LEFT")
+    end
+end
+
+---@class CheckboxConfig : ComponentConfig, RowConfig
+---@field label string
+---@field checked? boolean Deprecated, use get
+---@field get? fun(): boolean Read at build and on Refresh()
+---@field enabled? fun(): boolean Read on Refresh()
+---@field tooltip? TooltipText
+---@field onChange fun(checked: boolean)
+---@field icons? number[] Texture IDs between the checkbox and the label
+---@field infoTooltip? TooltipText Adds an info icon after the label
+---@field warningTooltip? TooltipText Adds a warning icon after the label
+---@field onRightClick? fun()
+---@field labelFont? string Font object name
+
+---@param parent table
+---@param config CheckboxConfig
+---@return table holder With .checkbox, .SetChecked(v), .GetChecked()
 function Components.Checkbox(parent, config)
-    local colors = CheckboxColors
     local initialChecked = config.get and config.get() or config.checked or false
 
     local CHECKBOX_W = 16
-    local ICON_SIZE = 16 -- Match checkbox size
+    local ICON_SIZE = 16
     local ICON_SPACING = 4
-    local LABEL_LEAD = ICON_SPACING + 1 -- gap between last icon (or checkbox) and label
-    local INFO_ICON_W = 14 -- info/warning icon shown after the label
+    local LABEL_LEAD = ICON_SPACING + 1
+    local INFO_ICON_W = 14
     local INFO_ICON_GAP = 4
     local labelFont = config.labelFont or "GameFontHighlightSmall"
 
-    -- Holder keeps a fixed size: callers anchor trailing icons to holder.right
-    -- and need a constant column boundary across rows. Pass holderWidth to override.
-    local holderWidth = config.holderWidth or 200
-    local holder = CreateFrame("Frame", nil, parent)
-    holder:SetSize(holderWidth, 20)
+    local holder, holderWidth = CreateRow(parent, config)
 
     local cb = CreateCheckboxCore(holder, initialChecked, config.onChange)
     cb:SetPoint("LEFT", 0, 0)
@@ -954,32 +1059,21 @@ function Components.Checkbox(parent, config)
         end
     end
 
-    -- Label. Free-flowing by default; pass labelWidth to cap (truncate) it
-    -- when the caller needs predictable label/holder alignment in a list.
     local label = holder:CreateFontString(nil, "OVERLAY", labelFont)
     label:SetPoint("LEFT", lastAnchor, "RIGHT", LABEL_LEAD, 0)
     label:SetWordWrap(false)
     local labelLeftX = CHECKBOX_W + iconCount * (ICON_SPACING + ICON_SIZE) + LABEL_LEAD
-    holder.labelOffset = labelLeftX -- exposed so callers can clamp against widgets anchored at holder.right
-    -- x of the first icon's left edge (fixed regardless of icon count), so a
-    -- caller can align a sub-row under the icon rather than under the label,
-    -- which drifts right with 3-4 icon buffs.
+    holder.labelOffset = labelLeftX
+    -- The label start moves with the icon count. A sub-row aligns under the first icon.
     holder.iconOffset = CHECKBOX_W + ICON_SPACING
-    if config.labelWidth ~= nil then
-        -- Clamp so the label cannot extend past holder.right and overlap
-        -- whatever the caller anchors there.
-        local hasInfoIcon = config.infoTooltip or config.warningTooltip
-        local trailing = hasInfoIcon and (INFO_ICON_GAP + INFO_ICON_W) or 0
-        local maxLabelW = holderWidth - labelLeftX - trailing
-        local labelWidth = max(0, min(config.labelWidth, maxLabelW))
-        label:SetWidth(labelWidth)
-        label:SetJustifyH("LEFT")
-    end
+    local hasInfoIcon = config.infoTooltip or config.warningTooltip
+    local trailing = hasInfoIcon and (INFO_ICON_GAP + INFO_ICON_W) or 0
+    FitRowLabel(label, config, holderWidth - labelLeftX - trailing)
     label:SetText(config.label)
     holder.label = label
+    SetTextColor(label, Theme.text)
     cb.label = label
 
-    -- Hover tooltip (on all interactive children, chained with hover visuals)
     if config.tooltip then
         local title = config.tooltip.title
         local desc = config.tooltip.desc
@@ -1004,8 +1098,7 @@ function Components.Checkbox(parent, config)
             infoIcon:SetAtlas("services-icon-warning")
             infoIcon:SetPoint("LEFT", label, "RIGHT", 4, 0)
         else
-            -- Custom atlases center differently than QuestNormal's "!"; nudge them
-            -- down a touch so the glyph sits on the label's text row.
+            -- Unlike the QuestNormal glyph, a custom atlas sits above the text row without the -1 offset.
             local customAtlas = tooltipData.atlas
             infoIcon:SetAtlas(customAtlas or "QuestNormal")
             infoIcon:SetPoint("LEFT", label, "RIGHT", 4, customAtlas and -1 or 0)
@@ -1016,10 +1109,9 @@ function Components.Checkbox(parent, config)
         infoBtn:SetPoint("CENTER", infoIcon, "CENTER", 0, 0)
 
         SetupTooltip(infoBtn, tooltipData.title, tooltipData.desc)
-        holder.infoIcon = infoIcon -- exposed so callers can anchor trailing widgets past it
+        holder.infoIcon = infoIcon
     end
 
-    -- Right-click callback (wired on all interactive children)
     if config.onRightClick then
         local function handleRightClick(_, button)
             if button == "RightButton" then
@@ -1041,14 +1133,9 @@ function Components.Checkbox(parent, config)
 
     function holder:SetEnabled(enabled)
         cb:SetEnabled(enabled)
-        if enabled then
-            label:SetTextColor(unpack(colors.text))
-        else
-            label:SetTextColor(unpack(colors.textDisabled))
-        end
+        SetLabelEnabled(label, enabled)
     end
 
-    -- Refresh method for OnShow pattern
     function holder:Refresh()
         if config.get then
             cb:SetChecked(config.get())
@@ -1073,12 +1160,8 @@ end
 -- DIMENSION LINK (chain toggle between Width/Height sliders)
 -- ============================================================================
 
-local DimensionLinkColors = {
-    linked = BR.Colors.AccentMuted,
-    unlinked = { 0.35, 0.35, 0.35, 1 },
-    hover = BR.Colors.Accent,
-    disabled = { 0.2, 0.2, 0.2, 1 },
-}
+local LINK_TEXTURE = "Interface\\AddOns\\BuffReminders\\Media\\link.tga"
+local UNLINK_TEXTURE = "Interface\\AddOns\\BuffReminders\\Media\\unlink.tga"
 
 ---@class DimensionLinkConfig
 ---@field isLinked fun(): boolean
@@ -1086,65 +1169,30 @@ local DimensionLinkColors = {
 ---@field onUnlink fun()
 ---@field enabled? fun(): boolean
 
----Create a small link/unlink toggle button for pairing Width and Height sliders
 ---@param parent Frame
 ---@param config DimensionLinkConfig
 ---@return Frame
 function Components.DimensionLink(parent, config)
-    local colors = DimensionLinkColors
+    local colors = Theme.link
     local ICON_SIZE = 16
-    local BAR_W = 2
-    local BAR_H = 10
-    local BRIDGE_W = 6
-    local BRIDGE_H = 2
-    local BREAK_OFFSET = 3 -- vertical offset for broken chain look
 
     local holder = CreateFrame("Button", nil, parent)
     holder:SetSize(ICON_SIZE, 20)
 
-    -- Draw a chain/link icon: two vertical bars connected by horizontal bridges
-    local leftBar = holder:CreateTexture(nil, "ARTWORK")
-    leftBar:SetSize(BAR_W, BAR_H)
+    local glyph = holder:CreateTexture(nil, "ARTWORK")
+    glyph:SetSize(ICON_SIZE, ICON_SIZE)
+    glyph:SetPoint("CENTER")
 
-    local rightBar = holder:CreateTexture(nil, "ARTWORK")
-    rightBar:SetSize(BAR_W, BAR_H)
-
-    local topBridge = holder:CreateTexture(nil, "ARTWORK")
-    topBridge:SetSize(BRIDGE_W, BRIDGE_H)
-
-    local bottomBridge = holder:CreateTexture(nil, "ARTWORK")
-    bottomBridge:SetSize(BRIDGE_W, BRIDGE_H)
-
-    local allParts = { leftBar, rightBar, topBridge, bottomBridge }
     local isEnabled = true
 
-    local function PositionParts(linked)
-        leftBar:ClearAllPoints()
-        rightBar:ClearAllPoints()
-        topBridge:ClearAllPoints()
-        bottomBridge:ClearAllPoints()
-        if linked then
-            leftBar:SetPoint("LEFT", holder, "CENTER", -BRIDGE_W / 2, 0)
-            rightBar:SetPoint("RIGHT", holder, "CENTER", BRIDGE_W / 2, 0)
-            topBridge:SetPoint("TOP", holder, "CENTER", 0, BAR_H / 2 - 1)
-            bottomBridge:SetPoint("BOTTOM", holder, "CENTER", 0, -(BAR_H / 2 - 1))
-        else
-            leftBar:SetPoint("LEFT", holder, "CENTER", -BRIDGE_W / 2, BREAK_OFFSET)
-            rightBar:SetPoint("RIGHT", holder, "CENTER", BRIDGE_W / 2, -BREAK_OFFSET)
-            topBridge:SetPoint("TOP", holder, "CENTER", 0, BAR_H / 2 - 1)
-            bottomBridge:SetPoint("BOTTOM", holder, "CENTER", 0, -(BAR_H / 2 - 1))
-        end
+    local function PaintGlyph(color)
+        glyph:SetVertexColor(color[1], color[2], color[3], color[4] or 1)
     end
 
     local function UpdateVisual()
         local linked = config.isLinked()
-        local color = isEnabled and (linked and colors.linked or colors.unlinked) or colors.disabled
-        for _, part in ipairs(allParts) do
-            part:SetColorTexture(unpack(color))
-        end
-        topBridge:SetShown(linked)
-        bottomBridge:SetShown(linked)
-        PositionParts(linked)
+        glyph:SetTexture(linked and LINK_TEXTURE or UNLINK_TEXTURE)
+        PaintGlyph(isEnabled and (linked and colors.linked or colors.unlinked) or colors.disabled)
     end
 
     holder:SetScript("OnClick", function()
@@ -1161,12 +1209,9 @@ function Components.DimensionLink(parent, config)
 
     holder:SetScript("OnEnter", function()
         if isEnabled then
-            local color = colors.hover
-            for _, part in ipairs(allParts) do
-                part:SetColorTexture(unpack(color))
-            end
-            local tipText = config.isLinked() and "Unlink width and height" or "Link width and height"
-            ShowTooltip(holder, tipText, "When linked, changing one updates both.", "ANCHOR_TOP")
+            PaintGlyph(colors.hover)
+            local tipText = config.isLinked() and L["DimensionLink.Unlink"] or L["DimensionLink.Link"]
+            ShowTooltip(holder, tipText, L["DimensionLink.Desc"], "ANCHOR_TOP")
         end
     end)
 
@@ -1193,26 +1238,10 @@ function Components.DimensionLink(parent, config)
     return holder
 end
 
-local ToggleColors = {
-    trackOff = { 0.12, 0.12, 0.12, 1 },
-    trackOn = { 0.15, 0.13, 0.08, 1 },
-    borderOff = BR.Colors.Border,
-    borderOn = { 0.6, 0.5, 0.2, 1 },
-    borderHover = { 0.45, 0.45, 0.45, 1 },
-    borderDisabled = { 0.2, 0.2, 0.2, 1 },
-    thumbOff = { 0.4, 0.4, 0.4, 1 },
-    thumbOn = BR.Colors.AccentMuted,
-    thumbHover = BR.Colors.Accent,
-    thumbDisabled = { 0.25, 0.25, 0.25, 1 },
-    text = { 1, 1, 1, 1 },
-    textDisabled = { 0.5, 0.5, 0.5, 1 },
-}
-
 ---@param parent Frame
 ---@param config ToggleConfig
 ---@return Frame
 function Components.Toggle(parent, config)
-    local colors = ToggleColors
     local checked
     if config.get then
         checked = config.get() and true or false
@@ -1223,57 +1252,45 @@ function Components.Toggle(parent, config)
     local TRACK_W = 32
     local LABEL_GAP = 6
 
-    -- Holder defaults to a fixed 200 so callers can anchor neighbours to
-    -- holder.right; pass holderWidth to override.
-    local holderWidth = config.holderWidth or 200
-    local holder = CreateFrame("Frame", nil, parent)
-    holder:SetSize(holderWidth, 20)
+    local holder, holderWidth = CreateRow(parent, config)
 
-    local track = CreateFrame("Button", nil, holder, "BackdropTemplate")
+    local track = CreateFrame("Button", nil, holder)
     track:SetSize(TRACK_W, 16)
     track:SetPoint("LEFT", 0, 0)
-    track:SetBackdrop({
-        bgFile = "Interface\\BUTTONS\\WHITE8x8",
-        edgeFile = "Interface\\BUTTONS\\WHITE8x8",
-        edgeSize = 1,
-    })
+    local surface = CreateSurface(track)
 
     local thumb = track:CreateTexture(nil, "OVERLAY")
     thumb:SetSize(12, 12)
-    thumb:SetColorTexture(1, 1, 1, 1)
+    local knobSheen = track:CreateTexture(nil, "OVERLAY", nil, 1)
+    knobSheen:SetPoint("TOPLEFT", thumb, "TOPLEFT", 0, 0)
+    knobSheen:SetPoint("TOPRIGHT", thumb, "TOPRIGHT", 0, 0)
+    knobSheen:SetHeight(1)
 
     local label = holder:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     label:SetPoint("LEFT", track, "RIGHT", LABEL_GAP, 0)
     label:SetWordWrap(false)
-    if config.labelWidth ~= nil then
-        -- Clamp so the label cannot extend past holder.right and overlap
-        -- anything the caller anchors there.
-        local maxLabelW = holderWidth - TRACK_W - LABEL_GAP
-        label:SetWidth(max(0, min(config.labelWidth, maxLabelW)))
-        label:SetJustifyH("LEFT")
-    end
+    FitRowLabel(label, config, holderWidth - TRACK_W - LABEL_GAP)
     label:SetText(config.label)
     holder.label = label
+    SetTextColor(label, Theme.text)
 
     local enabled = true
+    local hovered = false
 
     local function UpdateVisual()
+        local styles = Theme.toggle
+        local style
         if not enabled then
-            track:SetBackdropColor(unpack(colors.trackOff))
-            track:SetBackdropBorderColor(unpack(colors.borderDisabled))
-            thumb:SetVertexColor(unpack(colors.thumbDisabled))
-            label:SetTextColor(unpack(colors.textDisabled))
+            style = styles.disabled
         elseif checked then
-            track:SetBackdropColor(unpack(colors.trackOn))
-            track:SetBackdropBorderColor(unpack(colors.borderOn))
-            thumb:SetVertexColor(unpack(colors.thumbOn))
-            label:SetTextColor(unpack(colors.text))
+            style = hovered and styles.onHover or styles.on
         else
-            track:SetBackdropColor(unpack(colors.trackOff))
-            track:SetBackdropBorderColor(unpack(colors.borderOff))
-            thumb:SetVertexColor(unpack(colors.thumbOff))
-            label:SetTextColor(unpack(colors.text))
+            style = hovered and styles.offHover or styles.off
         end
+        PaintSurface(surface, style)
+        PaintGradient(thumb, "VERTICAL", style.knobBottom, style.knobTop)
+        SetColorTexture(knobSheen, style.sheen)
+        SetLabelEnabled(label, enabled)
 
         thumb:ClearAllPoints()
         if checked then
@@ -1295,20 +1312,12 @@ function Components.Toggle(parent, config)
     end)
 
     track:SetScript("OnEnter", function()
-        if not enabled then
-            return
-        end
-        if checked then
-            thumb:SetVertexColor(unpack(colors.thumbHover))
-        else
-            track:SetBackdropBorderColor(unpack(colors.borderHover))
-        end
+        hovered = true
+        UpdateVisual()
     end)
 
     track:SetScript("OnLeave", function()
-        if not enabled then
-            return
-        end
+        hovered = false
         UpdateVisual()
     end)
 
@@ -1340,6 +1349,8 @@ function Components.Toggle(parent, config)
     function holder:SetEnabled(value)
         enabled = value and true or false
         track:EnableMouse(enabled)
+        -- A track without mouse input gets no OnLeave, so the hover flag can go stale.
+        hovered = enabled and track:IsMouseOver()
         UpdateVisual()
     end
 
@@ -1366,44 +1377,56 @@ function Components.Toggle(parent, config)
     return holder
 end
 
--- Modern dropdown styling colors
-local DropdownColors = {
-    bg = { 0.15, 0.15, 0.15, 1 },
-    bgHover = { 0.2, 0.2, 0.2, 1 },
-    bgDisabled = { 0.1, 0.1, 0.1, 1 },
-    border = BR.Colors.Border,
-    borderHover = { 0.5, 0.5, 0.5, 1 },
-    borderDisabled = { 0.2, 0.2, 0.2, 1 },
-    arrow = { 0.7, 0.7, 0.7, 1 },
-    arrowHover = BR.Colors.Accent,
-    arrowDisabled = { 0.4, 0.4, 0.4, 1 },
-    text = { 1, 1, 1, 1 },
-    textDisabled = { 0.5, 0.5, 0.5, 1 },
-    menuBg = { 0.12, 0.12, 0.12, 0.98 },
-    menuBorder = BR.Colors.Border,
-    itemBgHover = { 0.25, 0.22, 0.1, 1 },
-    itemText = { 1, 1, 1, 1 },
-    itemTextHover = BR.Colors.Accent,
-    checkmark = BR.Colors.AccentMuted,
-}
+---Moves the arrow onto a cap frame at the right, which takes no mouse input.
+---@return fun(state: "normal"|"hover"|"open"|"disabled") paint
+local function DecorateDropdownField(button, arrow, buttonText)
+    local surface = CreateSurface(button)
+    local cap = CreateFrame("Frame", nil, button)
+    cap:SetPoint("TOPRIGHT", -1, -1)
+    cap:SetPoint("BOTTOMRIGHT", -1, 1)
+    cap:SetWidth(Theme.dropdown.capWidth)
+    local capFill = cap:CreateTexture(nil, "BACKGROUND")
+    capFill:SetAllPoints()
+    local capLine = cap:CreateTexture(nil, "BACKGROUND", nil, 1)
+    capLine:SetPoint("TOPLEFT", 0, 0)
+    capLine:SetPoint("TOPRIGHT", 0, 0)
+    capLine:SetHeight(1)
+    local divider = cap:CreateTexture(nil, "BORDER")
+    divider:SetPoint("TOPLEFT", 0, 0)
+    divider:SetPoint("BOTTOMLEFT", 0, 0)
+    divider:SetWidth(1)
+    arrow:SetParent(cap)
+    arrow:ClearAllPoints()
+    arrow:SetPoint("CENTER", 0, 0)
 
----Create the core dropdown (button + menu) - reusable by Dropdown and DirectionButtons
----@param parent table Parent frame
----@param width number Dropdown width
----@param options table[] Array of {label, value} options
----@param initialValue any Initial selected value
----@param onChange fun(value: any, label: string) Callback when selection changes
----@param maxItems? number Max visible items before scrolling (nil = no limit)
----@param itemInit? fun(item: table, label: FontString, opt: table) Optional per-item setup callback
----@return table dropdown Core dropdown with .button, .menu, .SetValue(), .GetValue(), .SetEnabled()
+    return function(state)
+        local style = Theme.dropdown[state] --[[@as ThemeStyle]]
+        PaintSurface(surface, style)
+        SetColorTexture(divider, style.divider)
+        PaintGradient(capFill, "VERTICAL", style.capBottom, style.capTop)
+        SetColorTexture(capLine, style.capLine)
+        local c = style.arrow --[[@as number[] ]]
+        arrow:SetVertexColor(c[1], c[2], c[3], c[4] or 1)
+        SetTextColor(buttonText, style.text)
+    end
+end
+
+---@param parent table
+---@param width number
+---@param options table[] {label, value} entries
+---@param initialValue any
+---@param onChange fun(value: any, label: string)
+---@param maxItems? number Visible items before the menu scrolls, nil for no limit
+---@param itemInit? fun(item: table, label: FontString, opt: table) Runs at each render of a menu item
+---@return table dropdown With .button, .menu, .SetValue(), .GetValue(), .SetEnabled()
 local function CreateDropdownCore(parent, width, options, initialValue, onChange, maxItems, itemInit)
-    local colors = DropdownColors
+    local itemColors = Theme.menuItem
     local BUTTON_HEIGHT = 22
     local ITEM_HEIGHT = 22
     local MENU_PADDING_V = 4
     local CHECK_SIZE = 14
     local CHECK_LEFT = 6
-    local LABEL_LEFT = CHECK_LEFT + CHECK_SIZE + 4 -- room for checkmark
+    local LABEL_LEFT = CHECK_LEFT + CHECK_SIZE + 4
     local LABEL_RIGHT_PAD = 8
 
     local currentValue = initialValue
@@ -1415,8 +1438,6 @@ local function CreateDropdownCore(parent, width, options, initialValue, onChange
         end
     end
 
-    -- Auto-grow menu width to fit the longest option label. Without this, item
-    -- text clips when labels are longer than the button (or font is bigger).
     local longestItemW = 0
     for _, opt in ipairs(options) do
         local w = MeasureTextWidth(opt.label or "", "GameFontHighlightSmall")
@@ -1431,13 +1452,8 @@ local function CreateDropdownCore(parent, width, options, initialValue, onChange
     local isHovered = false
 
     -- ==================== BUTTON ====================
-    local button = CreateFrame("Button", nil, parent, "BackdropTemplate")
+    local button = CreateFrame("Button", nil, parent)
     button:SetSize(width, BUTTON_HEIGHT)
-    button:SetBackdrop({
-        bgFile = "Interface\\Buttons\\WHITE8x8",
-        edgeFile = "Interface\\Buttons\\WHITE8x8",
-        edgeSize = 1,
-    })
 
     local buttonText = button:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     buttonText:SetPoint("LEFT", 8, 0)
@@ -1450,26 +1466,19 @@ local function CreateDropdownCore(parent, width, options, initialValue, onChange
     arrow:SetSize(12, 12)
     arrow:SetPoint("RIGHT", -6, 0)
     arrow:SetTexture("Interface\\ChatFrame\\ChatFrameExpandArrow")
-    arrow:SetRotation(math.rad(-90)) -- points down
+    arrow:SetRotation(math.rad(-90))
+
+    local paintField = DecorateDropdownField(button, arrow, buttonText)
 
     -- ==================== MENU ====================
-    -- Parent to the dropdown parent so the menu scrolls with the container.
-    -- If maxItems is set, always build the scroll infrastructure, even when the
-    -- current option count fits: :SetOptions can repopulate with any count and
-    -- the scroll child resizes. visibleCount stays mutable so SetOptions can
-    -- recompute the capped menu height.
+    -- The menu shares the dropdown parent, so it scrolls with the container.
+    -- With maxItems, the scroll frame exists even when the options fit, because :SetOptions can add more.
     local hasScroll = maxItems ~= nil
     local visibleCount = hasScroll and min(#options, maxItems) or #options
     local menuHeight = visibleCount * ITEM_HEIGHT + MENU_PADDING_V * 2
-    local menu = CreateFrame("Frame", nil, parent, "BackdropTemplate")
+    local menu = CreateFrame("Frame", nil, parent)
     menu:SetSize(menuWidth, menuHeight)
-    menu:SetBackdrop({
-        bgFile = "Interface\\Buttons\\WHITE8x8",
-        edgeFile = "Interface\\Buttons\\WHITE8x8",
-        edgeSize = 1,
-    })
-    menu:SetBackdropColor(unpack(colors.menuBg))
-    menu:SetBackdropBorderColor(unpack(colors.menuBorder))
+    PaintSurface(CreateSurface(menu), Theme.menu)
     menu:SetFrameStrata("FULLSCREEN_DIALOG")
     menu:EnableMouse(true)
     menu:Hide()
@@ -1500,25 +1509,17 @@ local function CreateDropdownCore(parent, width, options, initialValue, onChange
 
     -- ==================== VISUAL STATE ====================
     local function UpdateButtonVisual()
+        local state = "normal"
         if not isEnabled then
-            button:SetBackdropColor(unpack(colors.bgDisabled))
-            button:SetBackdropBorderColor(unpack(colors.borderDisabled))
-            buttonText:SetTextColor(unpack(colors.textDisabled))
-            arrow:SetVertexColor(unpack(colors.arrowDisabled))
-        elseif isHovered or isOpen then
-            button:SetBackdropColor(unpack(colors.bgHover))
-            button:SetBackdropBorderColor(unpack(colors.borderHover))
-            buttonText:SetTextColor(unpack(colors.text))
-            arrow:SetVertexColor(unpack(colors.arrowHover))
-        else
-            button:SetBackdropColor(unpack(colors.bg))
-            button:SetBackdropBorderColor(unpack(colors.border))
-            buttonText:SetTextColor(unpack(colors.text))
-            arrow:SetVertexColor(unpack(colors.arrow))
+            state = "disabled"
+        elseif isOpen then
+            state = "open"
+        elseif isHovered then
+            state = "hover"
         end
+        paintField(state)
     end
 
-    -- Track if mouse was down last frame (for click-outside detection)
     local wasMouseDown = false
 
     local function CloseMenu()
@@ -1531,22 +1532,19 @@ local function CreateDropdownCore(parent, width, options, initialValue, onChange
     local function OpenMenu()
         isOpen = true
         PositionMenu()
-        -- The menu sits on FULLSCREEN_DIALOG so it floats over the main options
-        -- panel (DIALOG strata). But dialogs also live on FULLSCREEN_DIALOG, so
-        -- inside a dialog the strata ties and draw order falls back to frame
-        -- level - the dialog's own widgets then paint over the open menu.
-        -- Raise the menu well above the button's level (recomputed each open so
-        -- it tracks a reparented/relevelled dropdown) so it always reads on top.
+        -- Dialogs share the FULLSCREEN_DIALOG strata of the menu, so the frame level decides the draw order.
+        -- Each open reads the button level, which can change when the dropdown moves.
         menu:SetFrameLevel((button:GetFrameLevel() or 0) + 50)
         menu:Show()
         if scrollFrame then
             scrollFrame:SetVerticalScroll(0)
         end
-        wasMouseDown = IsMouseButtonDown("LeftButton") -- Prevent immediate close from the opening click
+        -- The opening click must not count as a click outside the menu.
+        wasMouseDown = IsMouseButtonDown("LeftButton")
         UpdateButtonVisual()
     end
 
-    -- OnUpdate to detect clicks outside menu (only runs while menu is visible)
+    -- Closes the menu on a click outside it.
     menu:SetScript("OnUpdate", function()
         local isMouseDown = IsMouseButtonDown("LeftButton") or IsMouseButtonDown("RightButton")
 
@@ -1563,13 +1561,9 @@ local function CreateDropdownCore(parent, width, options, initialValue, onChange
     local itemParent = scrollChild or menu
     local items = {}
 
-    -- (Re)build menu items from the current `options`. Items are pooled across
-    -- :SetOptions calls (created on demand, surplus hidden), and each item reads
-    -- its option through `item.opt` so reused items pick up the new entry.
+    -- Items are pooled across :SetOptions calls, so each item reads its option through item.opt.
     local function renderItems()
-        -- Auto-grow the menu to the widest current label, recomputed here so a
-        -- later :SetOptions with longer labels still fits (the button keeps its
-        -- fixed width; only the dropdown menu widens).
+        -- The menu widens to the longest label. The button keeps its width.
         local longest = 0
         for _, opt in ipairs(options) do
             local w = MeasureTextWidth(opt.label or "", "GameFontHighlightSmall")
@@ -1598,12 +1592,19 @@ local function CreateDropdownCore(parent, width, options, initialValue, onChange
                 local itemBg = item:CreateTexture(nil, "BACKGROUND")
                 itemBg:SetAllPoints()
                 item._bg = itemBg
+                local bar = item:CreateTexture(nil, "BORDER")
+                bar:SetPoint("TOPLEFT", 0, 0)
+                bar:SetPoint("BOTTOMLEFT", 0, 0)
+                bar:SetWidth(2)
+                SetColorTexture(bar, itemColors.bar)
+                bar:Hide()
+                item._bar = bar
 
                 local check = item:CreateTexture(nil, "ARTWORK")
                 check:SetSize(CHECK_SIZE, CHECK_SIZE)
                 check:SetPoint("LEFT", CHECK_LEFT, 0)
                 check:SetTexture("Interface\\Buttons\\UI-CheckBox-Check")
-                check:SetVertexColor(unpack(colors.checkmark))
+                check:SetVertexColor(unpack(itemColors.check))
                 item.check = check
 
                 local label = item:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
@@ -1613,18 +1614,18 @@ local function CreateDropdownCore(parent, width, options, initialValue, onChange
                 label:SetJustifyH("LEFT")
                 item._label = label
 
-                -- Scripts read item.opt (refreshed each render) so a reused item
-                -- always acts on its current option, not a stale captured one.
                 item:SetScript("OnEnter", function()
-                    item._bg:SetColorTexture(unpack(colors.itemBgHover))
-                    item._label:SetTextColor(unpack(colors.itemTextHover))
+                    PaintGradient(item._bg, "HORIZONTAL", itemColors.hoverLeft, itemColors.hoverRight)
+                    item._bar:Show()
+                    SetTextColor(item._label, itemColors.textHover)
                     if item.opt and item.opt.desc then
                         ShowTooltip(item, item.opt.label, item.opt.desc, "ANCHOR_RIGHT")
                     end
                 end)
                 item:SetScript("OnLeave", function()
                     item._bg:SetColorTexture(0, 0, 0, 0)
-                    item._label:SetTextColor(unpack(colors.itemText))
+                    item._bar:Hide()
+                    SetTextColor(item._label, itemColors.text)
                     HideTooltip()
                 end)
                 item:SetScript("OnClick", function()
@@ -1659,11 +1660,10 @@ local function CreateDropdownCore(parent, width, options, initialValue, onChange
             item.opt = opt
             item.value = opt.value
             item._bg:SetColorTexture(0, 0, 0, 0)
+            item._bar:Hide()
             item._label:SetText(opt.label)
-            item._label:SetTextColor(unpack(colors.itemText))
+            SetTextColor(item._label, itemColors.text)
             item.check:SetShown(opt.value == currentValue)
-            -- Custom per-item setup (e.g., font preview); re-run so reused items
-            -- adopt the new option's styling.
             if itemInit then
                 itemInit(item, item._label, opt)
             end
@@ -1721,6 +1721,8 @@ local function CreateDropdownCore(parent, width, options, initialValue, onChange
         if not enabled and isOpen then
             CloseMenu()
         end
+        -- A button without mouse input gets no OnLeave, so the hover flag can go stale.
+        isHovered = enabled and button:IsMouseOver()
         UpdateButtonVisual()
     end
 
@@ -1728,13 +1730,10 @@ local function CreateDropdownCore(parent, width, options, initialValue, onChange
         return isEnabled
     end
 
-    ---Replace the dropdown options and rebuild the menu. Scroll-aware: the menu
-    ---height is capped at maxItems and the scroll child resizes to the new count.
-    ---@param newOptions table[] Array of {value, label} entries
+    ---@param newOptions table[] {value, label} entries
     function dropdown:SetOptions(newOptions)
         options = newOptions
-        -- Keep the current selection if it survives; otherwise fall back to the
-        -- first option so the button label and checkmarks stay consistent.
+        -- A selection that is no longer in the options falls back to the first option.
         local found = false
         for _, opt in ipairs(options) do
             if opt.value == currentValue then
@@ -1757,10 +1756,9 @@ local function CreateDropdownCore(parent, width, options, initialValue, onChange
     return dropdown
 end
 
----Create direction buttons (LEFT, CENTER, RIGHT, UP, DOWN)
----@param parent table Parent frame
----@param config DirectionButtonsConfig Configuration table
----@return table holder Frame containing direction dropdown with .SetDirection(dir)
+---@param parent table
+---@param config DirectionButtonsConfig
+---@return table holder With .SetDirection(dir)
 function Components.DirectionButtons(parent, config)
     local directions = { "LEFT", "CENTER", "RIGHT", "UP", "DOWN" }
     local dirLabels = {
@@ -1772,13 +1770,7 @@ function Components.DirectionButtons(parent, config)
     }
     local width = config.width or 90
     local labelText = config.label or L["Direction.Label"]
-    -- Explicit labelWidth -> hard. Omitted -> auto-grow.
-    local labelWidth
-    if config.labelWidth ~= nil then
-        labelWidth = config.labelWidth
-    else
-        labelWidth = max(70, MeasureTextWidth(labelText, "GameFontHighlightSmall") + 4)
-    end
+    local labelWidth = ResolveLabelWidth(config.labelWidth, labelText, 70, 70)
 
     local options = {}
     for _, dir in ipairs(directions) do
@@ -1795,6 +1787,7 @@ function Components.DirectionButtons(parent, config)
     label:SetJustifyH("LEFT")
     label:SetText(labelText)
     holder.label = label
+    SetTextColor(label, Theme.text)
 
     local initialValue = config.get and config.get() or config.selected
 
@@ -1810,11 +1803,9 @@ function Components.DirectionButtons(parent, config)
 
     function holder:SetEnabled(enabled)
         dropdown:SetEnabled(enabled)
-        local color = enabled and 1 or 0.5
-        label:SetTextColor(color, color, color)
+        SetLabelEnabled(label, enabled)
     end
 
-    -- Refresh method for OnShow pattern
     function holder:Refresh()
         if config.get then
             dropdown:SetValue(config.get())
@@ -1838,62 +1829,49 @@ end
 -- ============================================================================
 -- ZONE PICKER (vertical + alignment dropdowns)
 -- ============================================================================
--- Vertical (Above / Inside top / Inside middle / Inside bottom / Below) and
--- Align (Left / Center / Right) dropdowns. BR.TextPositions.ToVA / FromVA
--- convert between the two axes and the zone strings the callers use.
 
 ---@class ZonePickerConfig
----@field label string Item name shown to the left of the dropdowns
----@field labelWidth? number Default 70
----@field verticalWidth? number Width of the Vertical dropdown (default 110)
----@field alignWidth? number Width of the Align dropdown (default 85)
----@field get fun(): string Returns current zone name
+---@field label string
+---@field labelWidth? number
+---@field verticalWidth? number
+---@field alignWidth? number
+---@field get fun(): TextZone
 ---@field enabled? fun(): boolean
 ---@field disabledReason? string|fun(): string Hover text while `enabled` returns false
----@field onChange fun(zone: string)
+---@field onChange fun(zone: TextZone)
 ---@field off? TextOffToggle Adds "Off" as the first position
 
 ---@class TextOffToggle
 ---@field get fun(): boolean True while the text is hidden
 ---@field set fun(off: boolean) Writes the show/hide flag the text owns
 
--- Each Dropdown holder reserves an extra 10px past its `width` for the
--- chevron + internal padding (see Components.Dropdown). The container has
--- to include that or anything anchored to picker.RIGHT lands inside the
--- align dropdown.
+-- A Dropdown holder is 10 pixels wider than its width. Without this padding, a widget
+-- anchored to the picker RIGHT lands inside the align dropdown.
 local ZONE_PICKER_DD_PADDING = 10
-local ZONE_PICKER_LABEL_COLOR = { 1, 1, 1, 1 }
-local ZONE_PICKER_LABEL_DISABLED_COLOR = { 0.5, 0.5, 0.5, 1 }
 
--- Localized option lists, built once at file load. Locale strings stay stable
--- for the session.
 local ZONE_PICKER_VERTICAL_OPTIONS = {}
-for _, opt in ipairs(BR.TextPositions.VERTICAL_OPTIONS) do
+for _, opt in ipairs(BR.ZoneAxes.VERTICAL_OPTIONS) do
     ZONE_PICKER_VERTICAL_OPTIONS[#ZONE_PICKER_VERTICAL_OPTIONS + 1] = {
         value = opt.value,
         label = BR.L[opt.labelKey],
     }
 end
 local ZONE_PICKER_ALIGN_OPTIONS = {}
-for _, opt in ipairs(BR.TextPositions.ALIGN_OPTIONS) do
+for _, opt in ipairs(BR.ZoneAxes.ALIGN_OPTIONS) do
     ZONE_PICKER_ALIGN_OPTIONS[#ZONE_PICKER_ALIGN_OPTIONS + 1] = {
         value = opt.value,
         label = BR.L[opt.labelKey],
     }
 end
 
----Create a zone picker (label + vertical + align dropdowns).
 ---@param parent Frame
 ---@param config ZonePickerConfig
 function Components.ZonePicker(parent, config)
     local LW = config.labelWidth or 70
     local V_W = config.verticalWidth or 110
     local A_W = config.alignWidth or 85
-    -- The label -> visible-box distance has to come out at 5 to match
-    -- Slider/Dropdown/NumericStepper, or a ZonePicker stacked with them breaks
-    -- the column's vertical line. The nested Dropdown holders already inset
-    -- their own box by that 5 (empty label, then button at label RIGHT + 5), so
-    -- this anchors flush to the label and lets the inner inset supply the gap.
+    -- The nested Dropdown already insets its box by 5, the label gap of the other controls.
+    -- A second gap here breaks the column line.
     local LABEL_GAP = 0
     local GAP = 8
 
@@ -1934,7 +1912,7 @@ function Components.ZonePicker(parent, config)
             if isOff() then
                 return "OFF"
             end
-            local v = BR.TextPositions.ToVA(currentZone())
+            local v = BR.ZoneAxes.ToVA(currentZone())
             return v
         end,
         enabled = config.enabled,
@@ -1948,9 +1926,9 @@ function Components.ZonePicker(parent, config)
             if off and wasOff then
                 off.set(false)
             end
-            local _, a = BR.TextPositions.ToVA(currentZone())
+            local _, a = BR.ZoneAxes.ToVA(currentZone())
             if config.onChange then
-                config.onChange(BR.TextPositions.FromVA(v, a))
+                config.onChange(BR.ZoneAxes.FromVA(v, a))
             end
             if wasOff then
                 Components.RefreshAll()
@@ -1965,14 +1943,14 @@ function Components.ZonePicker(parent, config)
         width = A_W,
         options = ZONE_PICKER_ALIGN_OPTIONS,
         get = function()
-            local _, a = BR.TextPositions.ToVA(currentZone())
+            local _, a = BR.ZoneAxes.ToVA(currentZone())
             return a
         end,
         enabled = config.enabled,
         onChange = function(a)
-            local v = BR.TextPositions.ToVA(currentZone())
+            local v = BR.ZoneAxes.ToVA(currentZone())
             if config.onChange then
-                config.onChange(BR.TextPositions.FromVA(v, a))
+                config.onChange(BR.ZoneAxes.FromVA(v, a))
             end
         end,
     })
@@ -1981,16 +1959,8 @@ function Components.ZonePicker(parent, config)
     holder.verticalDropdown = verticalDD
     holder.alignDropdown = alignDD
 
-    -- Mirror the dropdowns' enabled state on the item label so the whole row
-    -- reads as one disabled element (otherwise the label stays white while
-    -- everything to its right is greyed).
     function holder:Refresh()
-        local enabledNow = not config.enabled or config.enabled()
-        if enabledNow then
-            itemLabel:SetTextColor(unpack(ZONE_PICKER_LABEL_COLOR))
-        else
-            itemLabel:SetTextColor(unpack(ZONE_PICKER_LABEL_DISABLED_COLOR))
-        end
+        SetLabelEnabled(itemLabel, not config.enabled or config.enabled())
         alignDD:SetShown(not isOff())
     end
 
@@ -2014,73 +1984,79 @@ end
 ---@field diffDbKey? string
 ---@field diffDefs? ToggleDef[]
 
----@type ToggleDef[]
-local SCENARIO_DIFF_DEFS = {
-    { key = "delves", label = "D", tooltip = { title = L["Content.Delves"] } },
-    { key = "others", label = "O", tooltip = { title = L["Content.OtherScenarios"] } },
-}
-
----@type ToggleDef[]
-local DUNGEON_DIFF_DEFS = {
-    { key = "normal", label = "N", tooltip = { title = L["Content.NormalDungeons"] } },
-    { key = "heroic", label = "H", tooltip = { title = L["Content.HeroicDungeons"] } },
-    { key = "mythic", label = "M", tooltip = { title = L["Content.MythicDungeons"] } },
-    { key = "mythicPlus", label = "M+", tooltip = { title = L["Content.MythicPlus"] } },
-    { key = "timewalking", label = "TW", tooltip = { title = L["Content.TimewalkingDungeons"] } },
-    { key = "follower", label = "F", tooltip = { title = L["Content.FollowerDungeons"] } },
-}
-
----@type ToggleDef[]
-local RAID_DIFF_DEFS = {
-    { key = "lfr", label = "LFR", tooltip = { title = L["Content.LFR"] } },
-    { key = "normal", label = "N", tooltip = { title = L["Content.NormalRaids"] } },
-    { key = "heroic", label = "H", tooltip = { title = L["Content.HeroicRaids"] } },
-    { key = "mythic", label = "M", tooltip = { title = L["Content.MythicRaids"] } },
-}
-
----@type ToggleDef[]
-local PVP_TYPE_DEFS = {
-    { key = "arena", label = "A", tooltip = { title = L["Content.Arena"] } },
-    { key = "bg", label = "B", tooltip = { title = L["Content.Battlegrounds"] } },
-}
-
----@type ToggleDef[]
-local CONTENT_TOGGLE_DEFS = {
-    { key = "openWorld", label = "W", tooltip = { title = L["Content.OpenWorld"] } },
-    { key = "housing", label = "H", tooltip = { title = L["Content.Housing"] } },
-    {
+-- Every content segment and sub-toggle of both clients. BR.BuffData.instanceContent picks the
+-- ones that this client renders.
+---@type table<string, ToggleDef>
+local CONTENT_DEFS = {
+    openWorld = { key = "openWorld", label = "W", tooltip = { title = L["Content.OpenWorld"] } },
+    housing = { key = "housing", label = "H", tooltip = { title = L["Content.Housing"] } },
+    scenario = {
         key = "scenario",
         label = "S",
         tooltip = { title = L["Content.Scenarios"] },
         diffDbKey = "scenarioDifficulty",
-        diffDefs = SCENARIO_DIFF_DEFS,
     },
-    {
+    dungeon = {
         key = "dungeon",
         label = "D",
         tooltip = { title = L["Content.Dungeons"] },
         diffDbKey = "dungeonDifficulty",
-        diffDefs = DUNGEON_DIFF_DEFS,
     },
-    {
-        key = "raid",
-        label = "R",
-        tooltip = { title = L["Content.Raids"] },
-        diffDbKey = "raidDifficulty",
-        diffDefs = RAID_DIFF_DEFS,
+    raid = { key = "raid", label = "R", tooltip = { title = L["Content.Raids"] }, diffDbKey = "raidDifficulty" },
+    pvp = { key = "pvp", label = "P", tooltip = { title = L["Content.PvP"] }, diffDbKey = "pvpType" },
+}
+
+---@type table<string, table<string, ToggleDef>>
+local DIFFICULTY_DEFS = {
+    scenario = {
+        delves = { key = "delves", label = "D", tooltip = { title = L["Content.Delves"] } },
+        others = { key = "others", label = "O", tooltip = { title = L["Content.OtherScenarios"] } },
     },
-    {
-        key = "pvp",
-        label = "P",
-        tooltip = { title = L["Content.PvP"] },
-        diffDbKey = "pvpType",
-        diffDefs = PVP_TYPE_DEFS,
+    dungeon = {
+        normal = { key = "normal", label = "N", tooltip = { title = L["Content.NormalDungeons"] } },
+        heroic = { key = "heroic", label = "H", tooltip = { title = L["Content.HeroicDungeons"] } },
+        mythic = { key = "mythic", label = "M", tooltip = { title = L["Content.MythicDungeons"] } },
+        mythicPlus = { key = "mythicPlus", label = "M+", tooltip = { title = L["Content.MythicPlus"] } },
+        timewalking = { key = "timewalking", label = "TW", tooltip = { title = L["Content.TimewalkingDungeons"] } },
+        follower = { key = "follower", label = "F", tooltip = { title = L["Content.FollowerDungeons"] } },
+    },
+    raid = {
+        lfr = { key = "lfr", label = "LFR", tooltip = { title = L["Content.LFR"] } },
+        normal = { key = "normal", label = "N", tooltip = { title = L["Content.NormalRaids"] } },
+        heroic = { key = "heroic", label = "H", tooltip = { title = L["Content.HeroicRaids"] } },
+        mythic = { key = "mythic", label = "M", tooltip = { title = L["Content.MythicRaids"] } },
+        raid40 = { key = "raid40", label = "40", tooltip = { title = L["Content.Raids40"] } },
+        raid20 = { key = "raid20", label = "20", tooltip = { title = L["Content.Raids20"] } },
+    },
+    pvp = {
+        arena = { key = "arena", label = "A", tooltip = { title = L["Content.Arena"] } },
+        bg = { key = "bg", label = "B", tooltip = { title = L["Content.Battlegrounds"] } },
     },
 }
 
--- The set of content and difficulty keys a visibility table can hold. Exported
--- so import validation needs no second copy of the same list.
-Components.ContentToggleDefs = CONTENT_TOGGLE_DEFS
+Components.ContentToggleCatalog = { content = CONTENT_DEFS, difficulties = DIFFICULTY_DEFS }
+
+---@type ToggleDef[]
+local CONTENT_TOGGLE_DEFS = {}
+do
+    local instanceContent = BR.BuffData.instanceContent
+    local titles = instanceContent.titles or {}
+    for _, key in ipairs(instanceContent.contentTypes) do
+        local def = CONTENT_DEFS[key]
+        local title = titles[key]
+        local toggle = { key = key, label = def.label, tooltip = title and { title = title } or def.tooltip }
+        local diffKeys = instanceContent.difficulties[key]
+        if diffKeys then
+            local diffDefs = {}
+            for i, diffKey in ipairs(diffKeys) do
+                diffDefs[i] = DIFFICULTY_DEFS[key][diffKey]
+            end
+            toggle.diffDbKey = def.diffDbKey
+            toggle.diffDefs = diffDefs
+        end
+        CONTENT_TOGGLE_DEFS[#CONTENT_TOGGLE_DEFS + 1] = toggle
+    end
+end
 
 local contentToggleByKey = {}
 local DIFF_MAPPINGS = {}
@@ -2096,7 +2072,6 @@ local SEGMENT_H = 16
 local DIVIDER_W = 1
 local DEFAULT_SEGMENT_W = 22
 
----Compute bar width for a given number of segments and segment width
 ---@param numSegments number
 ---@param segW number
 ---@return number
@@ -2114,25 +2089,81 @@ local BAR_H = SEGMENT_H + 2
 ---@field setState fun(key: string)
 ---@field onChange? fun()
 
----Create a generic segmented toggle bar
----@param parent table Parent frame
+---@class SegmentStyle
+---@field top number[]
+---@field bottom number[]
+---@field text number[]
+---@field sheen number[]
+---@field tintTop? number Fill factors on a per-content color. Nil keeps top and bottom.
+---@field tintBottom? number
+---@field tintText? number Text factor on a per-content color. Nil keeps text.
+---@field tintAlpha? number
+
+-- A sub-toggle that the caller blocks. It takes no clicks.
+---@type SegmentStyle
+local BLOCKED_SEGMENT = {
+    top = { 0.08, 0.02, 0.02, 1 },
+    bottom = { 0.08, 0.02, 0.02, 1 },
+    text = { 0.5, 0.2, 0.2, 1 },
+    sheen = CLEAR,
+}
+
+---@param c number[]
+---@param f number
+---@param a? number
+---@return number[]
+local function Scale(c, f, a)
+    return { c[1] * f, c[2] * f, c[3] * f, a or 1 }
+end
+
+-- Tinted colors per content color and style. Callers must not change a content color.
+local tintCache = setmetatable({}, { __mode = "k" })
+
+---@param style SegmentStyle
+---@param c number[]
+---@return {top: number[], bottom: number[], text: number[]}
+local function Tinted(style, c)
+    local byStyle = tintCache[c]
+    if not byStyle then
+        byStyle = {}
+        tintCache[c] = byStyle
+    end
+    local tint = byStyle[style]
+    if not tint then
+        tint = { top = style.top, bottom = style.bottom, text = style.text }
+        if style.tintTop then
+            tint.top, tint.bottom = Scale(c, style.tintTop), Scale(c, style.tintBottom)
+        end
+        if style.tintText then
+            tint.text = Scale(c, style.tintText, style.tintAlpha)
+        end
+        byStyle[style] = tint
+    end
+    return tint
+end
+
+---@param btn table Segment button with .bg, .sheen, .label
+---@param style SegmentStyle
+---@param c? number[] Per-content color
+local function PaintSegment(btn, style, c)
+    local colors = c and Tinted(style, c) or style
+    PaintGradient(btn.bg, "VERTICAL", colors.bottom, colors.top)
+    SetColorTexture(btn.sheen, style.sheen)
+    SetTextColor(btn.label, colors.text)
+end
+
+---@param parent table
 ---@param barConfig SegmentedBarConfig
----@return table container The bar container frame
----@return table toggleButtons Array of segment button frames
+---@return table container
+---@return table toggleButtons
 local function CreateSegmentedBar(parent, barConfig)
     local toggleDefs = barConfig.toggleDefs
     local segW = barConfig.segmentWidth or DEFAULT_SEGMENT_W
     local barW = ComputeBarWidth(#toggleDefs, segW)
 
-    local container = CreateFrame("Frame", nil, parent, "BackdropTemplate")
+    local container = CreateFrame("Frame", nil, parent)
     container:SetSize(barW, BAR_H)
-    container:SetBackdrop({
-        bgFile = "Interface\\Buttons\\WHITE8x8",
-        edgeFile = "Interface\\Buttons\\WHITE8x8",
-        edgeSize = 1,
-    })
-    container:SetBackdropColor(0.1, 0.1, 0.1, 0.8)
-    container:SetBackdropBorderColor(BORDER_R, BORDER_G, BORDER_B, 1)
+    PaintSurface(CreateSurface(container), Theme.segmentBar)
 
     local barDisabled = false
     local toggleButtons = {}
@@ -2149,43 +2180,27 @@ local function CreateSegmentedBar(parent, barConfig)
         btnLabel:SetPoint("CENTER", 0, -1)
         btnLabel:SetText(toggle.label)
 
-        local function UpdateToggleVisual()
-            if barDisabled then
-                bg:SetColorTexture(0, 0, 0, 0)
-                btnLabel:SetTextColor(0.25, 0.25, 0.25, 1)
-                return
-            end
-            local visualState
-            if barConfig.getVisualState then
-                visualState = barConfig.getVisualState(toggle.key)
-            else
-                visualState = barConfig.getState(toggle.key) and "on" or "off"
-            end
-            local c = toggle.color
-            if visualState == "on" then
-                if c then
-                    bg:SetColorTexture(c[1] * 0.25, c[2] * 0.25, c[3] * 0.25, 1)
-                    btnLabel:SetTextColor(c[1], c[2], c[3], 1)
-                else
-                    bg:SetColorTexture(0.18, 0.15, 0.08, 1)
-                    btnLabel:SetTextColor(unpack(BR.Colors.AccentMuted))
-                end
-            elseif visualState == "partial" then
-                if c then
-                    bg:SetColorTexture(c[1] * 0.15, c[2] * 0.15, c[3] * 0.15, 1)
-                    btnLabel:SetTextColor(c[1] * 0.7, c[2] * 0.7, c[3] * 0.7, 1)
-                else
-                    bg:SetColorTexture(0.12, 0.08, 0.02, 1)
-                    btnLabel:SetTextColor(0.7, 0.5, 0.1, 1)
-                end
-            else
-                bg:SetColorTexture(0, 0, 0, 0)
-                btnLabel:SetTextColor(0.4, 0.4, 0.4, 1)
-            end
-        end
-        btn.UpdateVisual = UpdateToggleVisual
+        local sheen = btn:CreateTexture(nil, "BACKGROUND", nil, 1)
+        sheen:SetPoint("TOPLEFT", 0, 0)
+        sheen:SetPoint("TOPRIGHT", 0, 0)
+        sheen:SetHeight(1)
+
         btn.bg = bg
         btn.label = btnLabel
+        btn.sheen = sheen
+
+        local function UpdateToggleVisual()
+            local state = "disabled"
+            if not barDisabled then
+                if barConfig.getVisualState then
+                    state = barConfig.getVisualState(toggle.key)
+                else
+                    state = barConfig.getState(toggle.key) and "on" or "off"
+                end
+            end
+            PaintSegment(btn, Theme.segment[state], toggle.color)
+        end
+        btn.UpdateVisual = UpdateToggleVisual
         UpdateToggleVisual()
 
         btn:SetScript("OnClick", function()
@@ -2200,19 +2215,18 @@ local function CreateSegmentedBar(parent, barConfig)
         end)
 
         local tipTitle = toggle.tooltip.title
-        SetupTooltip(btn, tipTitle, "Click to toggle visibility in " .. tipTitle:lower(), "ANCHOR_TOP")
+        SetupTooltip(btn, tipTitle, string.format(L["Content.ClickToToggleVisibility"], tipTitle:lower()), "ANCHOR_TOP")
 
         if i < #toggleDefs then
             local divider = container:CreateTexture(nil, "ARTWORK")
             divider:SetSize(DIVIDER_W, SEGMENT_H)
             divider:SetPoint("LEFT", btn, "RIGHT", 0, 0)
-            divider:SetColorTexture(BORDER_R, BORDER_G, BORDER_B, 0.8)
+            SetColorTexture(divider, Theme.segmentDivider)
         end
 
         toggleButtons[i] = btn
     end
 
-    ---Set whether the entire bar is disabled (non-interactive, all gray)
     ---@param disabled boolean
     function container:SetBarDisabled(disabled)
         barDisabled = disabled
@@ -2227,19 +2241,19 @@ end
 Components.CreateSegmentedBar = CreateSegmentedBar
 
 ---@class VisibilityTogglesConfig : ComponentConfig
----@field category? CategoryName Category for DB-backed visibility toggles
----@field store? VisibilityStore Custom data source (overrides category DB access)
----@field onChange fun() Callback when visibility changes
----@field noAutoRefresh? boolean Skip auto-registration in RefreshableComponents
----@field disabledSubToggles? table<string, table<string, {tooltip: TooltipText}>> Per-diffDbKey per-subKey overrides: greyed out, unclickable
+---@field category? CategoryName Reads and writes the visibility of this category in the profile
+---@field store? VisibilityStore Overrides category
+---@field onChange fun()
+---@field noAutoRefresh? boolean Skips the registration in RefreshableComponents
+---@field disabledSubToggles? table<string, table<string, {tooltip: TooltipText}>> By diffDbKey, then sub-key: blocked,
+---no clicks
 
 ---@class VisibilityStore
----@field getContent fun(key: string): boolean Whether content type is enabled
----@field setContent fun(key: string) Toggle content type
----@field getDiffTable fun(dbKey: string): table? Get difficulty sub-table (nil = all enabled)
----@field ensureDiffTable fun(dbKey: string): table Get or create difficulty sub-table
+---@field getContent fun(key: string): boolean
+---@field setContent fun(key: string) Flips the content type
+---@field getDiffTable fun(dbKey: string): table? Nil means that every difficulty is on
+---@field ensureDiffTable fun(dbKey: string): table Creates the table when it is absent
 
----Build a DB-backed VisibilityStore for a category
 ---@param category CategoryName
 ---@return VisibilityStore
 local function MakeCategoryStore(category)
@@ -2296,10 +2310,10 @@ local function MakeCategoryStore(category)
     }
 end
 
----Create standalone content + difficulty visibility toggles (D/R expand to the right)
----@param parent table Parent frame
----@param config VisibilityTogglesConfig Configuration table
----@return table holder Frame containing segmented toggle bar with D/R difficulty expansion
+---A content segment with difficulties opens its difficulty bar to the right.
+---@param parent table
+---@param config VisibilityTogglesConfig
+---@return table holder
 function Components.VisibilityToggles(parent, config)
     local store = config.store or MakeCategoryStore(config.category)
     local DIFF_SEGMENT_W = 26
@@ -2307,17 +2321,15 @@ function Components.VisibilityToggles(parent, config)
     local holder = CreateFrame("Frame", nil, parent)
     holder:SetSize(200, BAR_H)
 
-    -- All toggle buttons across all bars (content + difficulty bars) for Refresh
     local allToggleButtons = {}
 
-    -- Compute tri-state visual for D/R buttons: "on" (all diffs enabled), "partial" (some), "off" (content disabled)
     local function getDiffVisualState(contentKey, diffDbKey, diffDefs)
         if not store.getContent(contentKey) then
             return "off"
         end
         local diffTable = store.getDiffTable(diffDbKey)
         if not diffTable then
-            return "on" -- nil = all enabled
+            return "on"
         end
         local anyOn, anyOff = false, false
         for _, def in ipairs(diffDefs) do
@@ -2336,10 +2348,8 @@ function Components.VisibilityToggles(parent, config)
         end
     end
 
-    -- Forward-declare refreshAll so diff bar onChange can call it
     local refreshAll
 
-    -- Content label (LEFT anchor centers vertically in holder)
     local contentLabel = holder:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     contentLabel:SetPoint("LEFT", 0, 0)
     contentLabel:SetText(L["Content.ShowIn"])
@@ -2368,8 +2378,8 @@ function Components.VisibilityToggles(parent, config)
         allToggleButtons[#allToggleButtons + 1] = btn
     end
 
-    local diffBars = {} -- keyed by contentKey ("dungeon", "raid")
-    local activeDiffKey = nil -- which difficulty bar is currently shown
+    local diffBars = {}
+    local activeDiffKey = nil
 
     local expandArrow = CreateFrame("Frame", nil, holder)
     expandArrow:SetSize(10, BAR_H)
@@ -2381,9 +2391,7 @@ function Components.VisibilityToggles(parent, config)
     arrowTex:SetVertexColor(0.5, 0.5, 0.5, 1)
     expandArrow:Hide()
 
-    -- Pre-create difficulty bars
     for _, mapping in ipairs(DIFF_MAPPINGS) do
-        -- Resolve disabled sub-toggles before bar creation so setState can reference them
         local disabledSubs = config.disabledSubToggles and config.disabledSubToggles[mapping.diffDbKey]
 
         local bar, buttons = CreateSegmentedBar(holder, {
@@ -2398,11 +2406,9 @@ function Components.VisibilityToggles(parent, config)
                 local wasEnabled = t[key] ~= false
                 t[key] = not wasEnabled
 
-                -- Auto-manage content type toggle
                 if wasEnabled then
-                    -- Turned off: check if ALL toggleable subs are now off -> disable content type
-                    -- Skip force-disabled keys (e.g. arena for consumables) so they do not
-                    -- cause the parent to auto-disable when the only interactive sub is turned off.
+                    -- The content type turns off with its last clickable difficulty. A blocked
+                    -- sub-toggle does not count, because it would keep the content type on.
                     local anyStillOn = false
                     for _, def in ipairs(mapping.diffDefs) do
                         if not (disabledSubs and disabledSubs[def.key]) and t[def.key] ~= false then
@@ -2414,8 +2420,7 @@ function Components.VisibilityToggles(parent, config)
                         store.setContent(mapping.contentKey)
                     end
                 else
-                    -- Turned on from off: if content type was disabled, re-enable it
-                    -- and set only the clicked difficulty to true (others stay off)
+                    -- A click on an off content type turns it on with only the clicked difficulty.
                     if not store.getContent(mapping.contentKey) then
                         store.setContent(mapping.contentKey)
                         for _, def in ipairs(mapping.diffDefs) do
@@ -2425,7 +2430,7 @@ function Components.VisibilityToggles(parent, config)
                 end
             end,
             onChange = function()
-                -- Auto-manage can change multiple states; refresh everything
+                -- setState can change the content toggle too.
                 refreshAll()
                 config.onChange()
             end,
@@ -2439,8 +2444,7 @@ function Components.VisibilityToggles(parent, config)
                     local subBtn = buttons[j]
                     subBtn:SetScript("OnClick", function() end)
                     subBtn.UpdateVisual = function()
-                        subBtn.bg:SetColorTexture(0.08, 0.02, 0.02, 1)
-                        subBtn.label:SetTextColor(0.5, 0.2, 0.2, 1)
+                        PaintSegment(subBtn, BLOCKED_SEGMENT)
                     end
                     subBtn.UpdateVisual()
                     if disabledInfo.tooltip then
@@ -2478,7 +2482,7 @@ function Components.VisibilityToggles(parent, config)
         activeDiffKey = contentKey
     end
 
-    -- Override D and R button click to toggle difficulty bar to the right
+    -- A segment with difficulties opens its bar in place of a toggle.
     for _, mapping in ipairs(DIFF_MAPPINGS) do
         local btn = contentButtons[mapping.btnIndex]
         btn:SetScript("OnClick", function()
@@ -2516,38 +2520,30 @@ function Components.VisibilityToggles(parent, config)
 end
 
 ---@class DropdownOption
----@field label string Display text
----@field value any Value to pass to callback
----@field desc? string Optional description shown as tooltip on hover
+---@field label string
+---@field value any
+---@field desc? string Shown as a tooltip on hover
 
 ---@class DropdownConfig : ComponentConfig
----@field label string Label text
----@field options DropdownOption[] Available options
----@field selected? any Initial selected value (deprecated: prefer get)
----@field get? fun(): any Getter for initial value and refresh (preferred over selected)
----@field enabled? fun(): boolean Getter for enabled state, evaluated on Refresh()
----@field tooltip? TooltipText Tooltip on hover
----@field width? number Dropdown width (default 100)
----@field labelWidth? number Label width (default 70)
----@field maxItems? number Max visible items before scrolling (nil = no limit)
----@field itemInit? fun(item: table, label: FontString, opt: table) Optional per-item setup callback
----@field onChange fun(value: any) Callback when selection changes
+---@field label string
+---@field options DropdownOption[]
+---@field selected? any Deprecated, use get
+---@field get? fun(): any Read at build and on Refresh()
+---@field enabled? fun(): boolean Read on Refresh()
+---@field tooltip? TooltipText Shown on hover over the label
+---@field width? number
+---@field labelWidth? number
+---@field maxItems? number Visible items before the menu scrolls, nil for no limit
+---@field itemInit? fun(item: table, label: FontString, opt: table) Runs at each render of a menu item
+---@field onChange fun(value: any)
 
----Create a dropdown with label
----@param parent table Parent frame
----@param config DropdownConfig Configuration table
----@param _ string? Unused (was uniqueName for UIDropDownMenu, kept for API compatibility)
----@return table holder Frame containing dropdown with .SetValue(v), .GetValue(), .SetEnabled(bool)
+---@param parent table
+---@param config DropdownConfig
+---@param _ string? Unused, kept for API compatibility
+---@return table holder With .SetValue(v), .GetValue(), .SetEnabled(bool)
 function Components.Dropdown(parent, config, _)
     local width = config.width or 100
-    -- Explicit labelWidth -> hard target (preserves column alignment).
-    -- Omitted -> auto-grow from measured text.
-    local labelWidth
-    if config.labelWidth ~= nil then
-        labelWidth = config.labelWidth
-    else
-        labelWidth = max(70, MeasureTextWidth(config.label or "", "GameFontHighlightSmall") + 4)
-    end
+    local labelWidth = ResolveLabelWidth(config.labelWidth, config.label, 70, 70)
 
     local holder = CreateFrame("Frame", nil, parent)
     holder:SetSize(labelWidth + width + 10, 26)
@@ -2559,6 +2555,7 @@ function Components.Dropdown(parent, config, _)
     label:SetJustifyH("LEFT")
     label:SetText(config.label)
     holder.label = label
+    SetTextColor(label, Theme.text)
 
     local initialValue = config.get and config.get() or config.selected
 
@@ -2578,11 +2575,9 @@ function Components.Dropdown(parent, config, _)
 
     function holder:SetEnabled(enabled)
         dropdown:SetEnabled(enabled)
-        local color = enabled and 1 or 0.5
-        label:SetTextColor(color, color, color)
+        SetLabelEnabled(label, enabled)
     end
 
-    -- Hover tooltip (attached to label only, not the entire holder)
     if config.tooltip then
         local tipTitle = config.tooltip.title
         local tipDesc = config.tooltip.desc
@@ -2594,7 +2589,6 @@ function Components.Dropdown(parent, config, _)
         label:SetScript("OnLeave", HideTooltip)
     end
 
-    -- Refresh method for OnShow pattern
     function holder:Refresh()
         if config.get then
             dropdown:SetValue(config.get())
@@ -2616,26 +2610,20 @@ function Components.Dropdown(parent, config, _)
 end
 
 ---@class TabConfig : ComponentConfig
----@field name string Internal tab name
----@field label string Display label
----@field width? number Tab width (default 90)
----@field height? number Tab height (default 22)
+---@field name string Stored as tab.tabName
+---@field label string
+---@field width? number Minimum width. The tab grows to fit the label.
+---@field height? number
 
----Create a flat-style tab button
----@param parent table Parent frame
----@param config TabConfig Configuration table
----@return table tab Tab button with .SetActive(bool), .isActive
+---@param parent table
+---@param config TabConfig
+---@return table tab With .SetActive(bool), .isActive
 function Components.Tab(parent, config)
-    -- NOTE: config.width is treated as a MINIMUM, not a target. The tab grows
-    -- past it to fit a wider label. This is safe for callers that chain tabs
-    -- via `LEFT, prev, RIGHT, gap, 0`. Callers that place tabs at fixed X
-    -- coordinates must compute final widths themselves.
+    -- A caller that places tabs at a fixed x, not anchored to the previous tab, must measure the widths.
     local minWidth = config.width or 90
     local height = config.height or 22
 
-    -- Auto-grow tab width to fit text + side padding so labels never clip.
-    -- The active (GameFontHighlightSmall) and inactive (GameFontNormalSmall)
-    -- variants render at the same width, so either font gives the measurement.
+    -- The active and inactive fonts render at the same width, so one measurement fits both.
     local textW = MeasureTextWidth(config.label or "", "GameFontNormalSmall")
     local width = max(minWidth, textW + 16)
 
@@ -2643,12 +2631,22 @@ function Components.Tab(parent, config)
     tab:SetSize(width, height)
     tab.tabName = config.name
 
+    local colors = Theme.tab
+    local lineR, lineG, lineB = colors.line[1], colors.line[2], colors.line[3]
+
     local underline = tab:CreateTexture(nil, "ARTWORK")
     underline:SetHeight(2)
     underline:SetPoint("BOTTOMLEFT", 1, 0)
     underline:SetPoint("BOTTOMRIGHT", -1, 0)
-    underline:SetColorTexture(ACCENT_R, ACCENT_G, ACCENT_B, 0)
+    underline:SetColorTexture(lineR, lineG, lineB, 0)
     tab.underline = underline
+
+    local wash = tab:CreateTexture(nil, "BORDER")
+    wash:SetHeight(14)
+    wash:SetPoint("BOTTOMLEFT", 1, 0)
+    wash:SetPoint("BOTTOMRIGHT", -1, 0)
+    PaintGradient(wash, "VERTICAL", colors.washBottom, colors.washTop)
+    wash:Hide()
 
     local text = tab:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     text:SetPoint("CENTER", 0, 1)
@@ -2656,33 +2654,30 @@ function Components.Tab(parent, config)
     text:SetText(config.label)
     tab.text = text
 
-    local ACTIVE_TEXT = BR.Colors.Accent
-    local IDLE_TEXT = { 0.6, 0.6, 0.62 }
-    local HOVER_TEXT = { 0.85, 0.85, 0.85 }
-
     tab:SetScript("OnEnter", function(self)
         if not self.isActive then
-            self.text:SetTextColor(unpack(HOVER_TEXT))
-            self.underline:SetColorTexture(ACCENT_R, ACCENT_G, ACCENT_B, 0.25)
+            SetTextColor(self.text, colors.hover)
+            self.underline:SetColorTexture(lineR, lineG, lineB, colors.hoverAlpha)
         end
     end)
     tab:SetScript("OnLeave", function(self)
         if not self.isActive then
-            self.text:SetTextColor(unpack(IDLE_TEXT))
-            self.underline:SetColorTexture(ACCENT_R, ACCENT_G, ACCENT_B, 0)
+            SetTextColor(self.text, colors.idle)
+            self.underline:SetColorTexture(lineR, lineG, lineB, 0)
         end
     end)
 
     function tab:SetActive(active)
         self.isActive = active
+        wash:SetShown(active)
         if active then
             self.text:SetFontObject("GameFontHighlightSmall")
-            self.text:SetTextColor(unpack(ACTIVE_TEXT))
-            self.underline:SetColorTexture(ACCENT_R, ACCENT_G, ACCENT_B, 1)
+            SetTextColor(self.text, colors.active)
+            self.underline:SetColorTexture(lineR, lineG, lineB, 1)
         else
             self.text:SetFontObject("GameFontNormalSmall")
-            self.text:SetTextColor(unpack(IDLE_TEXT))
-            self.underline:SetColorTexture(ACCENT_R, ACCENT_G, ACCENT_B, 0)
+            SetTextColor(self.text, colors.idle)
+            self.underline:SetColorTexture(lineR, lineG, lineB, 0)
         end
     end
 
@@ -2691,47 +2686,36 @@ function Components.Tab(parent, config)
     return tab
 end
 
----Hairline under a tab strip. Drawn on the BORDER layer, so each tab's ARTWORK
----underline covers it. Anchor to the strip's left-most tab and pass the total
----strip width.
----@param parent table Frame owning the strip
----@param anchorTab table The left-most tab in the strip
----@param width number Total strip width the line should span
----@return table line The baseline texture
+---Hairline under a tab strip, on the BORDER layer, so the ARTWORK underline of each tab covers it.
+---@param parent table
+---@param anchorTab table The left-most tab of the strip
+---@param width number Width of the whole strip
+---@return table line The left half of the line. The right half anchors to it.
 function Components.TabBaseline(parent, anchorTab, width)
-    local line = parent:CreateTexture(nil, "BORDER")
-    line:SetHeight(1)
-    line:SetPoint("BOTTOMLEFT", anchorTab, "BOTTOMLEFT", 0, 0)
-    line:SetWidth(width)
-    line:SetColorTexture(1, 1, 1, 0.08)
-    return line
+    local left, right = BR.CreateRule(parent, "BORDER", Theme.tabRule)
+    left:SetPoint("BOTTOMLEFT", anchorTab, "BOTTOMLEFT", 0, 0)
+    left:SetWidth(width / 2)
+    right:SetPoint("LEFT", left, "RIGHT", 0, 0)
+    right:SetWidth(width / 2)
+    return left
 end
 
 ---@class TextInputConfig : ComponentConfig
----@field label string Display label
----@field value? string Initial value (deprecated: prefer get)
----@field get? fun(): string Getter for initial value and refresh (preferred over value)
----@field enabled? fun(): boolean Predicate for enabled state (refreshed on RefreshAll)
----@field width? number Input width (default 150)
----@field labelWidth? number Label width (default 80)
----@field numeric? boolean Numeric only input
----@field onChange? fun(text: string) Callback when text changes (on enter/focus lost)
+---@field label string
+---@field value? string Deprecated, use get
+---@field get? fun(): string Read at build and on Refresh()
+---@field enabled? fun(): boolean Read on Refresh()
+---@field width? number Input width
+---@field labelWidth? number
+---@field numeric? boolean
+---@field onChange? fun(text: string) Runs on Enter and on focus loss
 
----Create a labeled text input
----@param parent table Parent frame
----@param config TextInputConfig Configuration table
----@return table holder Frame with .editBox, .SetValue(v), .GetValue()
+---@param parent table
+---@param config TextInputConfig
+---@return table holder With .editBox, .SetValue(v), .GetValue(), .SetTextColor(c)
 function Components.TextInput(parent, config)
     local width = config.width or 150
-    -- Explicit labelWidth -> hard. Omitted -> auto-grow.
-    local labelWidth
-    if config.labelWidth ~= nil then
-        labelWidth = config.labelWidth
-    elseif config.label then
-        labelWidth = max(80, MeasureTextWidth(config.label, "GameFontHighlightSmall") + 4)
-    else
-        labelWidth = 80
-    end
+    local labelWidth = ResolveLabelWidth(config.labelWidth, config.label, 80, 80)
 
     local holder = CreateFrame("Frame", nil, parent)
     holder:SetSize(labelWidth + width + 5, 20)
@@ -2743,6 +2727,7 @@ function Components.TextInput(parent, config)
     label:SetJustifyH("LEFT")
     label:SetText(config.label)
     holder.label = label
+    SetTextColor(label, Theme.text)
 
     local editBox = CreateFrame("EditBox", nil, holder)
     editBox:SetFontObject("GameFontHighlightSmall")
@@ -2759,13 +2744,11 @@ function Components.TextInput(parent, config)
     end
     holder.editBox = editBox
 
-    -- Track editbox for focus cleanup
     if panelEditBoxes then
         tinsert(panelEditBoxes, editBox)
     end
 
-    -- OnEditFocusLost uses HookScript: SetScript replaces StyleEditBox's
-    -- focus-color reset.
+    -- A SetScript on OnEditFocusLost replaces the focus paint of StyleEditBox.
     if config.onChange then
         editBox:SetScript("OnEnterPressed", function(self)
             self:ClearFocus()
@@ -2790,13 +2773,15 @@ function Components.TextInput(parent, config)
 
     function holder:SetEnabled(enabled)
         editBox:SetEnabled(enabled)
-        local color = enabled and 1 or 0.5
-        label:SetTextColor(color, color, color)
-        local borderAlpha = enabled and 1 or 0.4
-        inputContainer:SetBackdropBorderColor(BORDER_R, BORDER_G, BORDER_B, borderAlpha)
+        SetLabelEnabled(label, enabled)
+        inputContainer:SetBoxEnabled(enabled)
     end
 
-    -- Refresh method for OnShow pattern
+    ---@param color? number[] Nil for the text color of the theme state
+    function holder:SetTextColor(color)
+        inputContainer:SetBoxTextColor(color)
+    end
+
     function holder:Refresh()
         if config.get then
             editBox:SetText(config.get() or "")
@@ -2821,27 +2806,22 @@ end
 -- NUMERIC STEPPER
 -- ============================================================================
 
----Create a compact numeric stepper with [-] value [+] buttons
----@param parent table Parent frame
----@param config table Configuration: label, min, max, step?, labelWidth?, get?, enabled?, inherited?, onChange?, formatValue?, tooltip?
----@return table holder Frame with .SetValue(n), .GetValue(), .SetEnabled(bool), .Refresh()
+---@param parent table
+---@param config table label, min, max, step?, labelWidth?, get?, enabled?, inherited?, onChange?, formatValue?, suffix?, tooltip?
+---@return table holder With .SetValue(n), .GetValue(), .SetEnabled(bool), .Refresh()
 function Components.NumericStepper(parent, config)
     local step = config.step or 1
     local BTN_SIZE = 16
-    -- Explicit labelWidth -> hard. Omitted -> auto-grow.
-    local labelWidth
-    if config.labelWidth ~= nil then
-        labelWidth = config.labelWidth
-    elseif config.label then
-        labelWidth = max(70, MeasureTextWidth(config.label, "GameFontHighlightSmall") + 4)
-    else
-        labelWidth = 70
-    end
+    local labelWidth = ResolveLabelWidth(config.labelWidth, config.label, 70, 70)
 
-    local displayText = config.formatValue or tostring
+    local suffix = config.suffix
+    local displayText = config.formatValue
+        or (suffix and function(val)
+            return val .. suffix
+        end)
+        or tostring
 
-    -- Auto-grow value box: at the default font 4-digit numbers fit in 26px, at
-    -- bigger fonts they do not. Measure the actual extents of min and max.
+    -- At a larger font, a 4-digit value overflows the minimum width.
     local minTxt = displayText(config.min or 0)
     local maxTxt = displayText(config.max or 100)
     local VALUE_WIDTH = max(
@@ -2859,6 +2839,7 @@ function Components.NumericStepper(parent, config)
     label:SetJustifyH("LEFT")
     label:SetText(config.label)
     holder.label = label
+    SetTextColor(label, Theme.text)
 
     if config.tooltip then
         local labelHover = CreateFrame("Frame", nil, holder)
@@ -2880,8 +2861,8 @@ function Components.NumericStepper(parent, config)
     valueText:SetAllPoints()
     valueText:SetWordWrap(false)
     valueText:SetJustifyH("CENTER")
+    SetTextColor(valueText, Theme.text)
 
-    -- Forward declarations (buttons needed by UpdateButtonStates, defined below)
     local UpdateButtonStates
 
     local function UpdateValueText()
@@ -2905,16 +2886,10 @@ function Components.NumericStepper(parent, config)
         end
     end
 
-    local minusBtn = CreateFrame("Button", nil, holder, "BackdropTemplate")
+    local minusBtn = CreateFrame("Button", nil, holder)
     minusBtn:SetSize(BTN_SIZE, BTN_SIZE)
     minusBtn:SetPoint("LEFT", label, "RIGHT", 5, 0)
-    minusBtn:SetBackdrop({
-        bgFile = "Interface\\Buttons\\WHITE8x8",
-        edgeFile = "Interface\\Buttons\\WHITE8x8",
-        edgeSize = 1,
-    })
-    minusBtn:SetBackdropColor(0.2, 0.2, 0.2, 1)
-    minusBtn:SetBackdropBorderColor(BORDER_R, BORDER_G, BORDER_B, 1)
+    local minusSurface = CreateSurface(minusBtn)
 
     local minusLabel = minusBtn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     minusLabel:SetPoint("CENTER", 0, 0)
@@ -2922,44 +2897,40 @@ function Components.NumericStepper(parent, config)
 
     valueBtn:SetPoint("LEFT", minusBtn, "RIGHT", 2, 0)
 
-    local plusBtn = CreateFrame("Button", nil, holder, "BackdropTemplate")
+    local plusBtn = CreateFrame("Button", nil, holder)
     plusBtn:SetSize(BTN_SIZE, BTN_SIZE)
     plusBtn:SetPoint("LEFT", valueBtn, "RIGHT", 2, 0)
-    plusBtn:SetBackdrop({
-        bgFile = "Interface\\Buttons\\WHITE8x8",
-        edgeFile = "Interface\\Buttons\\WHITE8x8",
-        edgeSize = 1,
-    })
-    plusBtn:SetBackdropColor(0.2, 0.2, 0.2, 1)
-    plusBtn:SetBackdropBorderColor(BORDER_R, BORDER_G, BORDER_B, 1)
+    local plusSurface = CreateSurface(plusBtn)
 
     local plusLabel = plusBtn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     plusLabel:SetPoint("CENTER", 0, 0)
     plusLabel:SetText("+")
 
+    local hoveredBtn, pressedBtn
+    local parts = {
+        { minusBtn, minusSurface, minusLabel, true },
+        { plusBtn, plusSurface, plusLabel, false },
+    }
     UpdateButtonStates = function()
-        if not isEnabled then
-            return
-        end
         local atMin = currentValue <= (config.min or 0)
         local atMax = currentValue >= (config.max or 100)
-        if atMin then
-            minusBtn:SetBackdropColor(0.15, 0.15, 0.15, 1)
-            minusBtn:SetBackdropBorderColor(0.2, 0.2, 0.2, 1)
-            minusLabel:SetTextColor(0.35, 0.35, 0.35)
-        else
-            minusBtn:SetBackdropColor(0.2, 0.2, 0.2, 1)
-            minusBtn:SetBackdropBorderColor(BORDER_R, BORDER_G, BORDER_B, 1)
-            minusLabel:SetTextColor(1, 1, 1)
-        end
-        if atMax then
-            plusBtn:SetBackdropColor(0.15, 0.15, 0.15, 1)
-            plusBtn:SetBackdropBorderColor(0.2, 0.2, 0.2, 1)
-            plusLabel:SetTextColor(0.35, 0.35, 0.35)
-        else
-            plusBtn:SetBackdropColor(0.2, 0.2, 0.2, 1)
-            plusBtn:SetBackdropBorderColor(BORDER_R, BORDER_G, BORDER_B, 1)
-            plusLabel:SetTextColor(1, 1, 1)
+        for _, part in ipairs(parts) do
+            local btn = part[1]
+            local atLimit = atMax
+            if part[4] then
+                atLimit = atMin
+            end
+            local state = "normal"
+            if not isEnabled then
+                state = "disabled"
+            elseif atLimit then
+                state = "limit"
+            elseif pressedBtn == btn then
+                state = "pressed"
+            elseif hoveredBtn == btn then
+                state = "hover"
+            end
+            PaintStyled(part[2], part[3], Theme.stepper[state])
         end
     end
 
@@ -2980,17 +2951,16 @@ function Components.NumericStepper(parent, config)
         valueBtn:Show()
     end)
 
-    editBox:SetScript("OnEscapePressed", function()
+    editBox:HookScript("OnEscapePressed", function()
         editContainer:Hide()
         valueBtn:Show()
     end)
 
-    editBox:SetScript("OnEditFocusLost", function()
+    editBox:HookScript("OnEditFocusLost", function()
         editContainer:Hide()
         valueBtn:Show()
     end)
 
-    -- Track editbox for focus cleanup on panel hide
     if panelEditBoxes then
         tinsert(panelEditBoxes, editBox)
     end
@@ -3007,21 +2977,22 @@ function Components.NumericStepper(parent, config)
     end)
     SetupTooltip(valueBtn, L["Component.AdjustValue"], L["Component.AdjustValue.Desc"], "ANCHOR_TOP")
 
-    local function IsBtnAtLimit(btn)
-        if btn == minusBtn then
-            return currentValue <= (config.min or 0)
-        end
-        return currentValue >= (config.max or 100)
-    end
-
     for _, btn in ipairs({ minusBtn, plusBtn }) do
         btn:SetScript("OnEnter", function(self)
-            if isEnabled and not IsBtnAtLimit(self) then
-                self:SetBackdropBorderColor(0.5, 0.5, 0.5, 1)
-                self:SetBackdropColor(0.25, 0.25, 0.25, 1)
-            end
+            hoveredBtn = self
+            UpdateButtonStates()
         end)
         btn:SetScript("OnLeave", function()
+            hoveredBtn = nil
+            pressedBtn = nil
+            UpdateButtonStates()
+        end)
+        btn:SetScript("OnMouseDown", function(self)
+            pressedBtn = self
+            UpdateButtonStates()
+        end)
+        btn:SetScript("OnMouseUp", function()
+            pressedBtn = nil
             UpdateButtonStates()
         end)
     end
@@ -3057,25 +3028,17 @@ function Components.NumericStepper(parent, config)
 
     function holder:SetEnabled(enabled)
         isEnabled = enabled
-        local color = enabled and 1 or 0.5
-        label:SetTextColor(color, color, color)
-        local valueColor = (enabled or (config.inherited and config.inherited())) and 1 or 0.5
-        valueText:SetTextColor(valueColor, valueColor, valueColor)
-        if enabled then
-            UpdateButtonStates()
-        else
+        -- An inherited value is real and applies, so it stays readable.
+        local readable = enabled or (config.inherited and config.inherited())
+        SetLabelEnabled(label, enabled)
+        SetLabelEnabled(valueText, readable)
+        if not enabled then
             editContainer:Hide()
             valueBtn:Show()
-            minusBtn:SetBackdropColor(0.15, 0.15, 0.15, 1)
-            minusBtn:SetBackdropBorderColor(0.2, 0.2, 0.2, 1)
-            plusBtn:SetBackdropColor(0.15, 0.15, 0.15, 1)
-            plusBtn:SetBackdropBorderColor(0.2, 0.2, 0.2, 1)
-            minusLabel:SetTextColor(0.5, 0.5, 0.5)
-            plusLabel:SetTextColor(0.5, 0.5, 0.5)
         end
+        UpdateButtonStates()
     end
 
-    -- Refresh method for OnShow pattern
     function holder:Refresh()
         if config.get then
             currentValue = config.get()
@@ -3102,31 +3065,46 @@ end
 -- ============================================================================
 
 ---@class ColorSwatchConfig : ComponentConfig
----@field label? string Display label
----@field get? fun(): number, number, number, number? Getter returning r, g, b [, a]
----@field enabled? fun(): boolean Getter for enabled state
----@field onChange fun(r: number, g: number, b: number, a?: number) Callback when color changes
----@field hasOpacity? boolean Show opacity/alpha slider (default false)
----@field labelWidth? number Width of label (default 70)
+---@field label? string
+---@field get? fun(): number, number, number, number?
+---@field enabled? fun(): boolean
+---@field onChange fun(r: number, g: number, b: number, a?: number)
+---@field hasOpacity? boolean Shows the opacity slider of the color picker
+---@field labelWidth? number
 
----Create a small color swatch that opens WoW's ColorPickerFrame on click
----@param parent table Parent frame
----@param config ColorSwatchConfig Configuration table
----@return table holder Frame containing color swatch with .SetColor(r,g,b,a?), .GetColor(), .SetEnabled(bool)
-function Components.ColorSwatch(parent, config)
-    -- Explicit labelWidth -> hard. Omitted -> auto-grow (or 0 if no label).
-    local labelWidth
-    if config.labelWidth ~= nil then
-        labelWidth = config.labelWidth
-    elseif config.label then
-        labelWidth = max(70, MeasureTextWidth(config.label, "GameFontHighlightSmall") + 4)
-    else
-        labelWidth = 0
+-- One swatch at a time owns the color picker. Its close callback runs when the
+-- picker hides, or when another swatch takes the picker over.
+local colorPickerOnClose
+local colorPickerHooked = false
+
+---@param onClose fun()
+local function WatchColorPicker(onClose)
+    if not colorPickerHooked then
+        colorPickerHooked = true
+        ColorPickerFrame:HookScript("OnHide", function()
+            local callback = colorPickerOnClose
+            colorPickerOnClose = nil
+            if callback then
+                callback()
+            end
+        end)
     end
+    local previous = colorPickerOnClose
+    colorPickerOnClose = onClose
+    if previous and previous ~= onClose then
+        previous()
+    end
+end
+
+---A click opens ColorPickerFrame.
+---@param parent table
+---@param config ColorSwatchConfig
+---@return table holder With .SetColor(r,g,b,a?), .GetColor(), .SetEnabled(bool)
+function Components.ColorSwatch(parent, config)
+    local labelWidth = ResolveLabelWidth(config.labelWidth, config.label, 70, 0)
     local SWATCH_SIZE = 16
 
-    -- Reserve room after the swatch for "100%" alpha text (when present); a
-    -- bigger font makes "100%" wider than the 50px floor.
+    -- At a larger font, the "100%" alpha text is wider than the 50-pixel floor.
     local alphaW = config.hasOpacity and (4 + MeasureTextWidth("100%", "GameFontHighlightSmall") + 4) or 0
     local trailingW = max(50, alphaW)
 
@@ -3142,16 +3120,16 @@ function Components.ColorSwatch(parent, config)
         label:SetText(config.label)
     end
     holder.label = label
+    SetTextColor(label, Theme.text)
 
-    local swatchBtn = CreateFrame("Button", nil, holder, "BackdropTemplate")
+    local swatchBtn = CreateFrame("Button", nil, holder)
     swatchBtn:SetSize(SWATCH_SIZE, SWATCH_SIZE)
     swatchBtn:SetPoint("LEFT", label, "RIGHT", 5, 0)
-    swatchBtn:SetBackdrop({
-        bgFile = "Interface\\Buttons\\WHITE8x8",
-        edgeFile = "Interface\\Buttons\\WHITE8x8",
-        edgeSize = 1,
-    })
-    swatchBtn:SetBackdropBorderColor(BORDER_R, BORDER_G, BORDER_B, 1)
+    local swatchColors = Theme.swatch
+    local swatchFill = swatchBtn:CreateTexture(nil, "BACKGROUND", nil, -7)
+    swatchFill:SetAllPoints()
+    local swatchEdge = CreateRing(swatchBtn, "BACKGROUND", -6, 0)
+    PaintRing(CreateRing(swatchBtn, "BACKGROUND", -5, 1, true), swatchColors.inner)
 
     local currentR, currentG, currentB, currentA = 1, 1, 1, 1
     if config.get then
@@ -3160,6 +3138,19 @@ function Components.ColorSwatch(parent, config)
         currentA = a or 1
     end
     local isEnabled = true
+    local isHovered, isPickerOpen = false, false
+    local openEdge = swatchColors.open
+    local function PaintSwatchEdge()
+        local edge = swatchColors.normal
+        if not isEnabled then
+            edge = swatchColors.disabled
+        elseif isPickerOpen and openEdge then
+            edge = openEdge
+        elseif isHovered then
+            edge = swatchColors.hover
+        end
+        PaintRing(swatchEdge, edge)
+    end
 
     local alphaText
     if config.hasOpacity then
@@ -3167,31 +3158,38 @@ function Components.ColorSwatch(parent, config)
         alphaText:SetPoint("LEFT", swatchBtn, "RIGHT", 4, 0)
         alphaText:SetWordWrap(false)
         alphaText:SetText(floor(currentA * 100) .. "%")
+        SetTextColor(alphaText, Theme.text)
     end
 
     local function UpdateSwatchColor()
-        swatchBtn:SetBackdropColor(currentR, currentG, currentB, 1)
+        swatchFill:SetColorTexture(currentR, currentG, currentB, 1)
         if alphaText then
             alphaText:SetText(floor(currentA * 100) .. "%")
         end
     end
     UpdateSwatchColor()
+    PaintSwatchEdge()
 
     swatchBtn:SetScript("OnEnter", function()
-        if isEnabled then
-            swatchBtn:SetBackdropBorderColor(0.5, 0.5, 0.5, 1)
-        end
+        isHovered = true
+        PaintSwatchEdge()
     end)
     swatchBtn:SetScript("OnLeave", function()
-        if isEnabled then
-            swatchBtn:SetBackdropBorderColor(BORDER_R, BORDER_G, BORDER_B, 1)
-        end
+        isHovered = false
+        PaintSwatchEdge()
     end)
 
     swatchBtn:SetScript("OnClick", function()
         if not isEnabled then
             return
         end
+        -- The watch runs the close callback of the previous owner, which can be this swatch.
+        WatchColorPicker(function()
+            isPickerOpen = false
+            PaintSwatchEdge()
+        end)
+        isPickerOpen = true
+        PaintSwatchEdge()
         local prevR, prevG, prevB, prevA = currentR, currentG, currentB, currentA
         local info = {
             r = currentR,
@@ -3231,21 +3229,14 @@ function Components.ColorSwatch(parent, config)
 
     function holder:SetEnabled(enabled)
         isEnabled = enabled
-        local color = enabled and 1 or 0.5
-        label:SetTextColor(color, color, color)
+        SetLabelEnabled(label, enabled)
         if alphaText then
-            alphaText:SetTextColor(color, color, color)
+            SetLabelEnabled(alphaText, enabled)
         end
-        if not enabled then
-            swatchBtn:SetBackdropBorderColor(0.2, 0.2, 0.2, 1)
-            swatchBtn:SetAlpha(0.35)
-        else
-            swatchBtn:SetBackdropBorderColor(BORDER_R, BORDER_G, BORDER_B, 1)
-            swatchBtn:SetAlpha(1)
-        end
+        swatchBtn:SetAlpha(enabled and 1 or 0.35)
+        PaintSwatchEdge()
     end
 
-    -- Refresh method for OnShow pattern
     function holder:Refresh()
         if config.get then
             local r, g, b, a = config.get()
@@ -3269,24 +3260,70 @@ function Components.ColorSwatch(parent, config)
     return holder
 end
 
-local ScrollbarColors = {
-    track = { 0.1, 0.1, 0.11, 0.5 },
-    thumb = { 0.3, 0.3, 0.3, 1 },
-    thumbHover = { 0.45, 0.45, 0.45, 1 },
-}
+---The thumb texture stays the drag handle, so its proportional height and hit area hold.
+---@param scrollBar table
+---@param thumb? table
+local function DecorateScrollbar(scrollBar, thumb)
+    local colors = Theme.scrollbar
+    local track = scrollBar:CreateTexture(nil, "BACKGROUND")
+    track:SetPoint("TOPLEFT", colors.trackInset, 0)
+    track:SetPoint("BOTTOMRIGHT", -colors.trackInset, 0)
+    PaintGradient(track, "HORIZONTAL", colors.trackLeft, colors.trackRight)
+    local frame = CreateFrame("Frame", nil, scrollBar)
+    frame:SetAllPoints(track)
+    frame:EnableMouse(false)
+    PaintRing(CreateRing(frame, "BACKGROUND", 0, 0, true), colors.trackEdge)
+    if not thumb then
+        return
+    end
+
+    thumb:SetSize(6, 40)
+    local sheen = scrollBar:CreateTexture(nil, "OVERLAY", nil, 7)
+    sheen:SetPoint("TOPLEFT", thumb, "TOPLEFT", 0, 0)
+    sheen:SetPoint("TOPRIGHT", thumb, "TOPRIGHT", 0, 0)
+    sheen:SetHeight(1)
+    SetColorTexture(sheen, colors.sheen)
+
+    local isHovered, isDragging = false, false
+    local dragColors = colors.drag
+    local function Paint()
+        local state = colors.normal
+        if isDragging and dragColors then
+            state = dragColors
+        elseif isHovered then
+            state = colors.hover
+        end
+        PaintGradient(thumb, "HORIZONTAL", state.left, state.right)
+    end
+    scrollBar:HookScript("OnEnter", function()
+        isHovered = true
+        Paint()
+    end)
+    scrollBar:HookScript("OnLeave", function()
+        isHovered = false
+        Paint()
+    end)
+    scrollBar:HookScript("OnMouseDown", function()
+        isDragging = true
+        Paint()
+    end)
+    scrollBar:HookScript("OnMouseUp", function()
+        isDragging = false
+        Paint()
+    end)
+    Paint()
+end
 
 local function ApplyModernScrollbarStyle(scrollBar)
     if not scrollBar then
         return
     end
-    local colors = ScrollbarColors
 
     local trackBg = scrollBar.trackBg or scrollBar.Track
     if trackBg then
         trackBg:SetAlpha(0)
     end
 
-    -- Try to find and hide the track textures
     for _, region in pairs({ scrollBar:GetRegions() }) do
         if region:GetObjectType() == "Texture" then
             local name = region:GetName() or ""
@@ -3296,27 +3333,8 @@ local function ApplyModernScrollbarStyle(scrollBar)
         end
     end
 
-    local track = scrollBar:CreateTexture(nil, "BACKGROUND")
-    track:SetColorTexture(unpack(colors.track))
-    track:SetPoint("TOPLEFT", 5, 0)
-    track:SetPoint("BOTTOMRIGHT", -5, 0)
-
-    -- Style the thumb (height is managed proportionally by SetupProportionalScrollbar)
-    local thumb = scrollBar.ThumbTexture or scrollBar.thumbTexture
-    if thumb then
-        thumb:SetColorTexture(unpack(colors.thumb))
-        thumb:SetSize(6, 40)
-
-        local thumbParent = thumb:GetParent()
-        if thumbParent and thumbParent.SetScript then
-            thumbParent:HookScript("OnEnter", function()
-                thumb:SetColorTexture(unpack(colors.thumbHover))
-            end)
-            thumbParent:HookScript("OnLeave", function()
-                thumb:SetColorTexture(unpack(colors.thumb))
-            end)
-        end
-    end
+    -- SetupProportionalScrollbar owns the thumb height.
+    DecorateScrollbar(scrollBar, scrollBar.ThumbTexture or scrollBar.thumbTexture)
 
     local scrollUp = scrollBar.ScrollUpButton or scrollBar.scrollUp or _G[scrollBar:GetName() .. "ScrollUpButton"]
     local scrollDown = scrollBar.ScrollDownButton
@@ -3334,11 +3352,8 @@ local function ApplyModernScrollbarStyle(scrollBar)
     end
 end
 
--- Size a legacy scrollbar's thumb to reflect how much content there is (thumb
--- length = viewport / content), and hide the whole bar when the page fits. Hooked
--- to the scroll frame's range/size events so it stays correct as pages rebuild.
 local SCROLLBAR_MIN_THUMB = 24
-local SCROLLBAR_MAX_THUMB_RATIO = 0.28 -- keep the handle compact, never near-full-track
+local SCROLLBAR_MAX_THUMB_RATIO = 0.28
 local function SetupProportionalScrollbar(scrollFrame, scrollBar)
     local thumb = scrollBar.ThumbTexture or scrollBar.thumbTexture
     local function Update()
@@ -3360,41 +3375,27 @@ local function SetupProportionalScrollbar(scrollFrame, scrollBar)
     scrollFrame:HookScript("OnScrollRangeChanged", Update)
     scrollFrame:HookScript("OnSizeChanged", Update)
     scrollFrame:HookScript("OnShow", Update)
-    Update() -- sync initial state before any event fires
+    Update()
 end
 
-local TextAreaColors = {
-    bg = { 0.08, 0.08, 0.08, 0.9 },
-    bgFocused = { 0.1, 0.1, 0.1, 0.95 },
-    border = BR.Colors.Border,
-    borderFocused = BR.Colors.Accent,
-    text = { 1, 1, 1, 1 },
-}
-
 ---@class TextAreaConfig : ComponentConfig
----@field width number Width of the text area
----@field height number Height of the text area
----@field readOnly? boolean If true, text cannot be edited (default false)
----@field onTextChanged? fun(text: string) Callback when text changes
----@field onFocusGained? fun() Callback when focus gained
----@field onFocusLost? fun() Callback when focus lost
+---@field width number
+---@field height number
+---@field readOnly? boolean
+---@field copyOnly? boolean The text exists for Ctrl+C: typed text reverts, and focus or a click selects all
+---@field onCopy? fun() Called on Ctrl+C in a copyOnly area. An addon cannot read the clipboard, so the key press is
+---the only sign
+---@field onTextChanged? fun(text: string)
+---@field onFocusGained? fun()
+---@field onFocusLost? fun()
 
----Create a multiline text area (no scrollbar, mouse wheel scrolls)
----@param parent table Parent frame
----@param config TextAreaConfig Configuration table
----@return table holder Frame with .editBox, .SetText(v), .GetText(), .HighlightText(), .SetFocus()
+---Multiline, with no scrollbar. The mouse wheel scrolls.
+---@param parent table
+---@param config TextAreaConfig
+---@return table holder With .editBox, .SetText(v), .GetText(), .HighlightText(), .SetFocus()
 function Components.TextArea(parent, config)
-    local colors = TextAreaColors
-
-    local holder = CreateFrame("Frame", nil, parent, "BackdropTemplate")
+    local holder = CreateFrame("Frame", nil, parent)
     holder:SetSize(config.width, config.height)
-    holder:SetBackdrop({
-        bgFile = "Interface\\Buttons\\WHITE8x8",
-        edgeFile = "Interface\\Buttons\\WHITE8x8",
-        edgeSize = 1,
-    })
-    holder:SetBackdropColor(unpack(colors.bg))
-    holder:SetBackdropBorderColor(unpack(colors.border))
 
     local scrollFrame = CreateFrame("ScrollFrame", nil, holder)
     scrollFrame:SetPoint("TOPLEFT", 1, -1)
@@ -3415,7 +3416,6 @@ function Components.TextArea(parent, config)
     editBox:SetAutoFocus(false)
     editBox:SetTextInsets(6, 6, 6, 6)
     editBox:EnableMouse(true)
-    editBox:SetTextColor(unpack(colors.text))
 
     if config.readOnly then
         editBox:SetScript("OnChar", function() end)
@@ -3426,25 +3426,13 @@ function Components.TextArea(parent, config)
     holder.editBox = editBox
     holder.scrollFrame = scrollFrame
 
-    local function UpdateFocusVisual(focused)
-        if focused then
-            holder:SetBackdropColor(unpack(colors.bgFocused))
-            holder:SetBackdropBorderColor(unpack(colors.borderFocused))
-        else
-            holder:SetBackdropColor(unpack(colors.bg))
-            holder:SetBackdropBorderColor(unpack(colors.border))
-        end
-    end
-
     editBox:SetScript("OnEditFocusGained", function(self)
-        UpdateFocusVisual(true)
         if config.onFocusGained then
             config.onFocusGained()
         end
     end)
 
     editBox:SetScript("OnEditFocusLost", function(self)
-        UpdateFocusVisual(false)
         if config.onFocusLost then
             config.onFocusLost()
         end
@@ -3466,13 +3454,41 @@ function Components.TextArea(parent, config)
         end
     end)
 
-    -- Track editbox for focus cleanup
+    -- After the SetScript calls above, so they do not replace the paint hooks.
+    DecorateEditBox(holder, editBox)
+    if config.readOnly then
+        holder:SetBoxTextColor(Theme.editBox.readOnly)
+    end
+
+    local copyText = ""
+    if config.copyOnly then
+        editBox:HookScript("OnTextChanged", function(self, userInput)
+            if userInput then
+                self:SetText(copyText)
+                self:HighlightText()
+            end
+        end)
+        -- A script passes its own arguments, and HighlightText reads them as a range.
+        local function SelectAll(self)
+            self:HighlightText()
+        end
+        editBox:HookScript("OnEditFocusGained", SelectAll)
+        -- A click places the cursor, so the area selects its text again.
+        editBox:HookScript("OnMouseUp", SelectAll)
+        editBox:HookScript("OnKeyDown", function(_, key)
+            if config.onCopy and key == "C" and (IsControlKeyDown() or IsMetaKeyDown()) then
+                config.onCopy()
+            end
+        end)
+    end
+
     if panelEditBoxes then
         tinsert(panelEditBoxes, editBox)
     end
 
     function holder:SetText(text)
-        editBox:SetText(text or "")
+        copyText = text or ""
+        editBox:SetText(copyText)
     end
 
     function holder:GetText()
@@ -3497,48 +3513,51 @@ end
 -- ============================================================================
 -- APPEARANCE GRID
 -- ============================================================================
--- Declarative 2-column, 3-row grid of appearance controls:
 --   Row 1: Width [link] Height
 --   Row 2: Zoom         Border
 --   Row 3: Spacing      Alpha
 
 ---@class AppearanceGridConfig
----@field get fun(key: string, default: any): any  Read setting value
----@field set fun(key: string, value: any)          Write setting value
----@field setMulti fun(changes: table)              Batch write settings
----@field isLinked fun(): boolean                   Are width/height linked?
----@field onLink fun()                              Called when user re-links dimensions
----@field onUnlink fun()                            Called when user unlinks dimensions
----@field enabled? fun(): boolean                   Wraps all controls (nil = always enabled)
----@field masqueCheck? fun(): boolean               Returns true when Masque is active (disables zoom/border)
+---@field get fun(key: string, default: any): any
+---@field set fun(key: string, value: any)
+---@field setMulti fun(changes: table)              Writes several settings in one call
+---@field isLinked fun(): boolean                   True while width and height are linked
+---@field onLink fun()
+---@field onUnlink fun()
+---@field enabled? fun(): boolean                   Applies to every control, nil for always enabled
+---@field masqueCheck? fun(): boolean               True while Masque is active, which disables zoom and border
 ---@field inherited? fun(): boolean                 True while the values follow the Defaults page
 ---@field disabledReason? string|fun(): string     Hover text while `enabled` returns false
----@field labelWidth? number                        Shared label column; omitted = measured from the grid labels
----@field spacingPx? boolean                       Spacing in absolute pixels (0-32), not a fraction of the icon width
----@field zoomMax? number                           Zoom slider maximum (default 15)
+---@field labelWidth? number                        Floor for the label column, which grows to fit the grid labels
+---@field zoomMax? number
+---@field spacingMin? number                        A negative value lets icons overlap
+---@field borderBlocked? fun(): boolean               True when the border does not draw, which disables the border
+---slider
+---@field borderBlockedReason? string|fun(): string Hover text while `borderBlocked` returns true
 
----Text size stepper + color swatch on one row. The swatch writes textColor and
----textAlpha as a pair.
+---Count size stepper and color swatch on one row, and the missing label size stepper for the
+---next row. The swatch writes textColor and textAlpha as a pair.
 ---@param parent Frame
----@param config AppearanceGridConfig Same get/set/setMulti/enabled contract as AppearanceGrid
+---@param config AppearanceGridConfig
 ---@param labelWidth number?
----@return Frame holder The size stepper; the swatch is anchored to its right
+---@return Frame holder The count size stepper. The caller lays out holder.missingSize as the second row.
 function Components.TextStyleRow(parent, config, labelWidth)
     local enabled = config.enabled
 
     local sizeHolder = Components.NumericStepper(parent, {
-        label = L["Appearance.Text"],
+        label = L["Appearance.CountSize"],
         labelWidth = labelWidth,
         min = 6,
         max = 32,
+        suffix = "px",
         get = function()
-            return config.get("textSize", BR.defaults.defaults.textSize)
+            return config.get("countTextSize", BR.defaults.defaults.countTextSize)
         end,
         enabled = enabled,
         inherited = config.inherited,
         disabledReason = config.disabledReason,
         onChange = function(val)
-            config.set("textSize", val)
+            config.set("countTextSize", val)
         end,
     })
 
@@ -3559,18 +3578,33 @@ function Components.TextStyleRow(parent, config, labelWidth)
     })
     colorHolder:SetPoint("LEFT", sizeHolder, "RIGHT", 12, 0)
 
+    local missingSizeHolder = Components.NumericStepper(parent, {
+        label = L["Appearance.MissingSize"],
+        labelWidth = labelWidth,
+        min = 6,
+        max = 32,
+        suffix = "px",
+        get = function()
+            return config.get("missingTextSize", BR.defaults.defaults.missingTextSize)
+        end,
+        enabled = enabled,
+        inherited = config.inherited,
+        disabledReason = config.disabledReason,
+        onChange = function(val)
+            config.set("missingTextSize", val)
+        end,
+    })
+
     sizeHolder.colorSwatch = colorHolder
+    sizeHolder.missingSize = missingSizeHolder
     return sizeHolder
 end
 
----Create a 2-column appearance grid with standard layout
+---Icon geometry only. Text size and color are in Components.TextStyleRow.
 ---@param parent Frame
 ---@param config AppearanceGridConfig
 ---@return {frame: Frame, height: number, holders: table, labelWidth: number}
 function Components.AppearanceGrid(parent, config)
-    -- Compute label width from the longest row label so columns align
-    -- regardless of locale or font replacement. The grid is icon geometry only;
-    -- text size and color live in Components.TextStyleRow.
     local labels = {
         L["Appearance.Width"],
         L["Appearance.Height"],
@@ -3588,9 +3622,7 @@ function Components.AppearanceGrid(parent, config)
     end
     LW = max(LW, config.labelWidth or 0)
 
-    -- Conservative value-box width estimate: sliders auto-size their own value
-    -- text but COL2 needs to clear the widest possible col-1 right edge so
-    -- col-2 widgets never overlap. "100%" is the widest display string used.
+    -- COL2 must clear the widest value box of column 1. "100%" is the widest value text.
     local SLIDER_W = 100
     local VALUE_W = max(40, MeasureTextWidth("100%", "GameFontHighlightSmall") + 8)
     local LINK_BTN_W = 16
@@ -3632,7 +3664,6 @@ function Components.AppearanceGrid(parent, config)
         return reason
     end
 
-    -- Forward declarations for cross-refresh
     local widthHolder, heightHolder
 
     widthHolder = Components.Slider(frame, {
@@ -3706,43 +3737,57 @@ function Components.AppearanceGrid(parent, config)
     })
     zoomHolder:SetPoint("TOPLEFT", 0, -ROW_H)
 
+    local borderEnabled = masqueCheck and masqueEnabled or (enabled and baseEnabled or nil)
+    local borderInherited, borderDisabledReason = masqueInherited, masqueDisabledReason
+    local borderBlocked = config.borderBlocked
+    if borderBlocked then
+        local gate = borderEnabled
+        borderEnabled = function()
+            return (not gate or gate()) and not borderBlocked()
+        end
+        borderInherited = function()
+            return masqueInherited() and not borderBlocked()
+        end
+        borderDisabledReason = function()
+            if not masqueActive() and borderBlocked() then
+                return ResolveDisabledReason(config.borderBlockedReason)
+            end
+            return masqueDisabledReason()
+        end
+    end
+
     local borderHolder = Components.Slider(frame, {
         label = L["Appearance.Border"],
         min = 0,
         max = 8,
         labelWidth = LW,
-        inherited = masqueInherited,
-        disabledReason = masqueDisabledReason,
+        inherited = borderInherited,
+        disabledReason = borderDisabledReason,
         suffix = "px",
         get = function()
             return config.get("borderSize", BR.DEFAULT_BORDER_SIZE)
         end,
-        enabled = masqueCheck and masqueEnabled or (enabled and baseEnabled or nil),
+        enabled = borderEnabled,
         onChange = function(val)
             config.set("borderSize", val)
         end,
     })
     borderHolder:SetPoint("TOPLEFT", COL2, -ROW_H)
 
-    -- Spacing is a fraction of the icon width, or absolute pixels with spacingPx.
-    local spacingPx = config.spacingPx == true
     local spacingHolder = Components.Slider(frame, {
         label = L["Appearance.Spacing"],
-        min = 0,
-        max = spacingPx and 32 or 50,
+        min = config.spacingMin or -8,
+        max = 64,
         labelWidth = LW,
         inherited = config.inherited,
         disabledReason = config.disabledReason,
-        suffix = spacingPx and "px" or "%",
+        suffix = "px",
         get = function()
-            if spacingPx then
-                return config.get("spacing", 4)
-            end
-            return floor((config.get("spacing", 0.2)) * 100)
+            return config.get("spacing", BR.defaults.defaults.spacing)
         end,
         enabled = enabled and baseEnabled or nil,
         onChange = function(val)
-            config.set("spacing", spacingPx and val or val / 100)
+            config.set("spacing", val)
         end,
     })
     spacingHolder:SetPoint("TOPLEFT", 0, -ROW_H * 2)
@@ -3783,14 +3828,12 @@ function Components.AppearanceGrid(parent, config)
     }
 end
 
----Initialize panelEditBoxes reference (called from CreateOptionsPanel)
----@param editBoxes table[] The editboxes array from the options panel
+---@param editBoxes table[] The edit box list of the options panel
 function Components.SetEditBoxesRef(editBoxes)
     panelEditBoxes = editBoxes
 end
 
----True when nothing in the frame's ancestry reaches UIParent, which is how a
----dialog signals that it tore its body down (SetParent(nil) on the body).
+---A dialog tears its body down with SetParent(nil), so a torn-down frame never reaches UIParent.
 local function IsDetached(frame)
     local node = frame
     while node do
@@ -3802,11 +3845,8 @@ local function IsDetached(frame)
     return true
 end
 
----Drop tracked edit boxes whose dialog body is gone. Every edit box a factory
----builds registers here, including the ones in a dialog that rebuilds its body
----per open, so without this the list grows for the whole session. Call it from
----a dialog teardown after the body is unparented. Mirrors the auto-prune in
----RefreshAll. Iterate in reverse so table.remove during the walk is safe.
+---A dialog that rebuilds its body at each open must call this after it unparents the old body.
+---Otherwise the edit box list grows for the whole session.
 function Components.PruneEditBoxes()
     if not panelEditBoxes then
         return
@@ -3818,7 +3858,6 @@ function Components.PruneEditBoxes()
     end
 end
 
----Clear focus on every tracked edit box that is still attached.
 function Components.ClearEditBoxFocus()
     Components.PruneEditBoxes()
     if not panelEditBoxes then
@@ -3829,13 +3868,8 @@ function Components.ClearEditBoxFocus()
     end
 end
 
----Refresh all registered components (call on panel OnShow)
----
----Drops each holder whose ancestry no longer reaches UIParent instead of
----refreshing it. A teardown unparents a body frame, not each holder, so a
----direct GetParent() check misses the holders inside that body.
----Plain refresh hooks (tables without a frame) have no GetParent and are never
----pruned. Iterate in reverse so table.remove during the walk is safe.
+---Drops a detached holder. A teardown unparents the body frame, not each holder, so the walk
+---follows the whole ancestry. A plain table with a Refresh hook has no GetParent and stays.
 function Components.RefreshAll()
     for i = #RefreshableComponents, 1, -1 do
         local component = RefreshableComponents[i]
@@ -3847,10 +3881,8 @@ function Components.RefreshAll()
     end
 end
 
----Unregister a single holder from the refresh registry.
----Use when tearing down dynamic components whose parent frame is being destroyed,
----so Components.RefreshAll() does not keep invoking their :Refresh() on stale state.
----@param holder table Component holder previously added via a factory
+---Stops RefreshAll from calling :Refresh() on a torn-down component.
+---@param holder table
 function Components.Unregister(holder)
     if not holder then
         return
@@ -3863,22 +3895,17 @@ function Components.Unregister(holder)
     end
 end
 
----Create a scrollable content container with auto-calculated width
----@param parent Frame Parent frame
----@param config ScrollableContainerConfig Configuration table
----@return table scrollFrame Scroll frame with :GetContentFrame(), :SetContentHeight(h), :GetContentWidth()
----@return table content Content frame
+---@param parent Frame
+---@param config ScrollableContainerConfig
+---@return table scrollFrame With :GetContentFrame(), :SetContentHeight(h), :GetContentWidth()
+---@return table content
 function Components.ScrollableContainer(parent, config)
     local contentHeight = config.contentHeight or 600
     local scrollbarWidth = config.scrollbarWidth or 24
-    -- Explicit width is required when this container is nested inside a
-    -- larger parent (e.g. a sub-list inside a page). Without it, contentWidth
-    -- comes from parent:GetWidth() and overflows the visible scroll area: the
-    -- caller sizes the scroll frame smaller than the parent, but the inner
-    -- content child cannot know that.
+    -- Without a width, the content takes the parent width, which can be wider than the scroll area.
     local explicitWidth = config.width
 
-    local scrollFrame = CreateFrame("ScrollFrame", nil, parent, "UIPanelScrollFrameTemplate")
+    local scrollFrame = CreateFrame("ScrollFrame", nil, parent, "UIPanelScrollFrameTemplate") --[[@as table]]
     scrollFrame:SetClipsChildren(true)
     if explicitWidth then
         scrollFrame:SetWidth(explicitWidth)
@@ -3893,9 +3920,7 @@ function Components.ScrollableContainer(parent, config)
         SetupProportionalScrollbar(scrollFrame, scrollBar)
     end
 
-    -- Fixed wheel step. The template's default steps by half the scrollbar height,
-    -- which jumps ~half a page per tick on a tall bar; a fixed step (~1.5 rows)
-    -- feels consistent regardless of page length.
+    -- The template steps by half the scrollbar height, which jumps half a page on a tall bar.
     scrollFrame:EnableMouseWheel(true)
     scrollFrame:SetScript("OnMouseWheel", function(self, delta)
         local maxScroll = self:GetVerticalScrollRange() or 0
@@ -3903,26 +3928,23 @@ function Components.ScrollableContainer(parent, config)
         self:SetVerticalScroll(newScroll)
     end)
 
-    -- Content frame. Width tracks the scroll frame's visible area minus the
-    -- scrollbar so anchored-RIGHT children clear the scrollbar instead of
-    -- being painted under it.
+    -- The content stops at the scrollbar, so a child anchored to RIGHT does not draw under it.
     local content = CreateFrame("Frame", nil, scrollFrame)
     local effectiveWidth = explicitWidth or (parent.GetWidth and parent:GetWidth() or 540)
     local contentWidth = effectiveWidth - scrollbarWidth
     content:SetSize(contentWidth, contentHeight)
     scrollFrame:SetScrollChild(content)
 
-    -- Edge fades show that content continues past an edge. They live on a
-    -- mouse-transparent overlay above the scrolling child and stop short of the
-    -- scrollbar column.
+    -- Edge fades show that the content continues past an edge.
     local fadeOverlay = CreateFrame("Frame", nil, scrollFrame)
     fadeOverlay:SetAllPoints(scrollFrame)
     fadeOverlay:SetFrameLevel(scrollFrame:GetFrameLevel() + 20)
     fadeOverlay:EnableMouse(false)
 
-    local FADE_HEIGHT = 20
-    local opaque = CreateColor(0.05, 0.05, 0.06, 0.95)
-    local clear = CreateColor(0.05, 0.05, 0.06, 0)
+    local FADE_HEIGHT = Theme.scrollFade.height
+    local fadeColor = Theme.scrollFade.color
+    local opaque = CreateColor(fadeColor[1], fadeColor[2], fadeColor[3], fadeColor[4])
+    local clear = CreateColor(fadeColor[1], fadeColor[2], fadeColor[3], 0)
     local function MakeFade(edge, bottomColor, topColor)
         local tex = fadeOverlay:CreateTexture(nil, "OVERLAY")
         tex:SetColorTexture(1, 1, 1)
@@ -3934,8 +3956,8 @@ function Components.ScrollableContainer(parent, config)
         tex:Hide()
         return tex
     end
-    local topFade = MakeFade("TOP", clear, opaque) -- opaque at the very top edge
-    local bottomFade = MakeFade("BOTTOM", opaque, clear) -- opaque at the very bottom edge
+    local topFade = MakeFade("TOP", clear, opaque)
+    local bottomFade = MakeFade("BOTTOM", opaque, clear)
 
     local function UpdateFades()
         local scroll = scrollFrame:GetVerticalScroll() or 0
@@ -3969,32 +3991,26 @@ function Components.ScrollableContainer(parent, config)
     return scrollFrame, content
 end
 
----Create a vertical layout helper for positioning elements
----@param parent table Parent frame
----@param config VerticalLayoutConfig Configuration table
----@return table layout Layout helper with :Add(component, spacing), :AddText(fontString, height), :Space(amount), :GetY()
+---@param parent table
+---@param config VerticalLayoutConfig
+---@return table layout
 function Components.VerticalLayout(parent, config)
     local x = config.x or 0
     local y = config.y or 0
     local currentY = y
 
     local layout = {}
-    -- Every frame anchored through :Add/:AddText/:AddRow, so :ShiftAllBy can
-    -- re-anchor the whole stack.
     local items = {}
-    -- Every advance in order, so :Reflow can replay the stack after a block
-    -- added with :AddDynamic changes height.
+    -- Every advance in order, so :Reflow can replay the stack.
     local steps = {}
 
-    ---Add a component at the current Y position and advance
-    ---@param component table Component frame to position
-    ---@param height? number Height to advance (uses component height if not specified)
-    ---@param spacing? number Extra spacing after component (default 0)
+    ---@param component table
+    ---@param height? number Nil advances by the component height
+    ---@param spacing? number
     function layout:Add(component, height, spacing)
         component:SetPoint("TOPLEFT", parent, "TOPLEFT", x, currentY)
         tinsert(items, { frame = component, x = x, y = currentY })
-        -- A component with dynamic height (e.g. Banner) must recompute after it
-        -- is anchored, before :Add reads the height.
+        -- A component that fits its height to its width, for example Banner, can do so only once anchored.
         if not height and component.FitHeight then
             component:FitHeight()
         end
@@ -4003,10 +4019,9 @@ function Components.VerticalLayout(parent, config)
         currentY = currentY - advanceHeight - (spacing or 0)
     end
 
-    ---Add a component whose height can change after the build. Call :Reflow
-    ---after the change, so everything below it moves.
+    ---For a component whose height can change after the build. Call :Reflow after the change.
     ---@param component table
-    ---@param heightFn fun(): number Current height to advance
+    ---@param heightFn fun(): number
     ---@param spacing? number
     function layout:AddDynamic(component, heightFn, spacing)
         component:SetPoint("TOPLEFT", parent, "TOPLEFT", x, currentY)
@@ -4015,10 +4030,9 @@ function Components.VerticalLayout(parent, config)
         currentY = currentY - heightFn() - (spacing or 0)
     end
 
-    ---Add a font string at the current Y position and advance
-    ---@param fontString table FontString to position
-    ---@param height number Height to advance
-    ---@param spacing? number Extra spacing after text (default 0)
+    ---@param fontString table
+    ---@param height number
+    ---@param spacing? number
     function layout:AddText(fontString, height, spacing)
         fontString:SetPoint("TOPLEFT", parent, "TOPLEFT", x, currentY)
         tinsert(items, { frame = fontString, x = x, y = currentY })
@@ -4026,8 +4040,7 @@ function Components.VerticalLayout(parent, config)
         currentY = currentY - height - (spacing or 0)
     end
 
-    ---Add vertical space
-    ---@param amount number Space to add
+    ---@param amount number
     function layout:Space(amount)
         tinsert(steps, { height = amount, spacing = 0 })
         currentY = currentY - amount
@@ -4052,27 +4065,24 @@ function Components.VerticalLayout(parent, config)
         currentY = cy
     end
 
-    ---Get current Y position
     ---@return number
     function layout:GetY()
         return currentY
     end
 
-    ---Set X position for subsequent items
-    ---@param newX number New X position
+    ---@param newX number
     function layout:SetX(newX)
         x = newX
     end
 
-    ---Get current X position
     ---@return number
     function layout:GetX()
         return x
     end
 
-    ---Add multiple components on the same row, advancing Y by the tallest
-    ---@param rowItems table[] Array of {component, xOffset} pairs
-    ---@param spacing? number Extra spacing after row (default 0)
+    ---Advances by the tallest component of the row.
+    ---@param rowItems table[] {component, xOffset} pairs
+    ---@param spacing? number
     function layout:AddRow(rowItems, spacing)
         local maxH = 0
         local step = { frames = {}, xs = {}, spacing = spacing or 0 }
@@ -4092,21 +4102,6 @@ function Components.VerticalLayout(parent, config)
         currentY = currentY - maxH - (spacing or 0)
     end
 
-    ---Re-anchor every frame added so far by `dy` (negative = down). Used to
-    ---vertically center a finished dialog body. Only re-anchors frames anchored
-    ---directly via :Add/:AddText/:AddRow - frames the caller later re-pointed to
-    ---a sibling ride along with their anchor automatically.
-    ---@param dy number Pixels to shift (added to each frame's stored Y offset)
-    function layout:ShiftAllBy(dy)
-        if dy == 0 then
-            return
-        end
-        for _, item in ipairs(items) do
-            item.frame:ClearAllPoints()
-            item.frame:SetPoint("TOPLEFT", parent, "TOPLEFT", item.x, item.y + dy)
-        end
-    end
-
     return layout
 end
 
@@ -4114,31 +4109,25 @@ end
 -- BANNER
 -- ============================================================================
 
----Create a warning banner with left accent bar and muted background
----@param parent table Parent frame
+---Without config.height, the caller must anchor both sides of the banner, then call :FitHeight(),
+---so that later siblings see the final height. VerticalLayout:Add does this.
+---@param parent table
 ---@param config {text: string, icon?: string, color?: string, visible?: function, height?: number, bgAlpha?: number}
----@return table holder Banner frame with :Refresh(), :SetText()
+---@return table holder With :Refresh(), :SetText(), :FitHeight()
 function Components.Banner(parent, config)
     local ICON_SIZE = 14
     local ICON_LEFT = 10
     local ICON_GAP = 6
     local TEXT_RIGHT_PAD = 8
-    local TEXT_VERT_PAD = 12 -- padding above and below the text
-    local TEXT_NONFLOW_W = ICON_LEFT + ICON_SIZE + ICON_GAP + TEXT_RIGHT_PAD -- the width that is not text
+    local TEXT_VERT_PAD = 12
+    local TEXT_NONFLOW_W = ICON_LEFT + ICON_SIZE + ICON_GAP + TEXT_RIGHT_PAD
 
     local hasExplicitHeight = config.height ~= nil
     local BANNER_MIN = 26
-    -- Initial height is one line plus padding. FitHeight refines it once the
-    -- holder has a width.
     local BANNER_HEIGHT = config.height
         or max(BANNER_MIN, MeasureTextHeight("Wg", "GameFontHighlightSmall") + TEXT_VERT_PAD)
 
-    -- Color presets: "red" (warning) or "orange" (info)
-    local colors = {
-        red = { bg = { 0.18, 0.06, 0.06, 0.6 }, accent = { 0.7, 0.12, 0.1, 0.8 }, text = { 0.85, 0.7, 0.65 } },
-        orange = { bg = { 0.18, 0.12, 0.04, 0.6 }, accent = { 0.7, 0.45, 0.1, 0.8 }, text = { 0.9, 0.78, 0.6 } },
-    }
-    local c = colors[config.color] or colors.red
+    local c = Theme.banner[config.color] or Theme.banner.red
 
     local holder = CreateFrame("Frame", nil, parent)
     holder:SetHeight(BANNER_HEIGHT)
@@ -4151,13 +4140,22 @@ function Components.Banner(parent, config)
     end
     bg:SetColorTexture(unpack(bgColor))
 
-    local accent = holder:CreateTexture(nil, "ARTWORK")
-    accent:SetPoint("BOTTOMLEFT")
-    accent:SetPoint("BOTTOMRIGHT")
-    accent:SetHeight(1.5)
-    accent:SetColorTexture(unpack(c.accent))
+    local accentBottom = holder:CreateTexture(nil, "ARTWORK")
+    accentBottom:SetPoint("BOTTOMLEFT")
+    accentBottom:SetPoint("BOTTOMRIGHT")
+    accentBottom:SetHeight(1.5)
+    SetColorTexture(accentBottom, c.accentBottom)
+    local accentLeft = holder:CreateTexture(nil, "ARTWORK")
+    accentLeft:SetPoint("TOPLEFT")
+    accentLeft:SetPoint("BOTTOMLEFT")
+    accentLeft:SetWidth(2)
+    SetColorTexture(accentLeft, c.accentLeft)
+    local bottomLine = holder:CreateTexture(nil, "ARTWORK")
+    bottomLine:SetPoint("BOTTOMLEFT")
+    bottomLine:SetPoint("BOTTOMRIGHT")
+    bottomLine:SetHeight(1)
+    SetColorTexture(bottomLine, c.line)
 
-    -- Icon (supports atlas names or texture file paths)
     local icon = holder:CreateTexture(nil, "ARTWORK")
     icon:SetSize(ICON_SIZE, ICON_SIZE)
     icon:SetPoint("LEFT", ICON_LEFT, 0)
@@ -4168,9 +4166,6 @@ function Components.Banner(parent, config)
         icon:SetAtlas(iconPath)
     end
 
-    -- Text. Wrap is left enabled so long localized strings flow to multiple
-    -- lines instead of clipping; the holder grows vertically to fit (see
-    -- OnSizeChanged below). The caller can pin a fixed height via config.height.
     local text = holder:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     text:SetPoint("LEFT", icon, "RIGHT", ICON_GAP, 0)
     text:SetPoint("RIGHT", -TEXT_RIGHT_PAD, 0)
@@ -4178,13 +4173,6 @@ function Components.Banner(parent, config)
     text:SetText(config.text or "")
     text:SetTextColor(unpack(c.text))
 
-    -- Recompute holder height to fit wrapped text given the current width.
-    -- Skipped when caller pinned an explicit height.
-    -- IMPORTANT: callers using auto-fit must set BOTH anchors (TOPLEFT/LEFT
-    -- and RIGHT) before calling :FitHeight(); the OnSizeChanged hook is a
-    -- defensive backup for parent resizes, but the initial layout must
-    -- call FitHeight synchronously so siblings positioned afterward see the
-    -- final height. VerticalLayout:Add does this automatically.
     local lastWidth
     function holder:FitHeight()
         if hasExplicitHeight then
@@ -4209,7 +4197,7 @@ function Components.Banner(parent, config)
     end
 
     holder:SetScript("OnSizeChanged", function(_, w)
-        -- Respond to width changes only: a height change re-fires OnSizeChanged.
+        -- FitHeight changes the height, which fires OnSizeChanged again.
         if w == lastWidth then
             return
         end

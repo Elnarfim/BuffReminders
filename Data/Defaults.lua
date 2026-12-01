@@ -2,17 +2,18 @@ local _, ns = ...
 ---@class BR
 local BR = ns
 
--- The addon's entire default config. Pure data, exported as BR.defaults - the
--- single source; read it directly, no module-namespaced alias.
--- enabledBuffs holds only explicit user choices; it ships empty. A buff's
--- ship default is declared on the buff definition itself (`defaultEnabled = false`
--- for opt-in buffs) and resolved at read time by StateHelpers.IsBuffEnabled - no
--- migration and no per-profile seeding needed for new off-by-default buffs.
+local Spec = BR.Spec
+
+-- The default profile of the addon, exported as BR.defaults. Read it directly, not
+-- through a module alias.
+-- enabledBuffs holds only explicit user choices and ships empty. A buff declares its
+-- default on its definition (`defaultEnabled = false`), and `BR.Config.IsBuffEnabled`
+-- resolves it at read time, so a new off-by-default buff needs no migration.
 
 ---@alias BuffTrackingMode "all"|"my_buffs"|"personal"|"self_only"|"smart"
 
 ---@class ExternalsSettings
----@field useCustomAppearance boolean False = the appearance keys inherit from the global `defaults` (BR.GetExternalSetting)
+---@field useCustomAppearance boolean False = the appearance keys inherit from the global `defaults`
 ---@field position CategoryPosition
 ---@field anchorFrame? string Frame name; nil = screen placement, as for the categories
 ---@field anchorPoint? string
@@ -21,18 +22,18 @@ local BR = ns
 ---@field iconZoom number
 ---@field borderSize number
 ---@field iconAlpha number
----@field spacing number Absolute px (Blizzard's elementSpacing), not an iconSize multiplier
+---@field spacing number Gap in px
 ---@field durationSize number Countdown text, centered on the icon
 ---@field showSwipe boolean Radial sweep that uncovers as the time runs out
 ---@field growDirection "LEFT"|"RIGHT"|"UP"|"DOWN" The flow layout has no centered growth
 ---@field showTooltips boolean
 ---@field showCasterName boolean
 ---@field casterNameSize number
----@field casterNamePosition "TOP"|"BOTTOM"|"LEFT"|"RIGHT"
+---@field casterNamePosition IconSide
 ---@field casterNameOffsetX number
 ---@field casterNameOffsetY number
 ---@field entries table<string, true> Tracked keys. Empty = the display is off
----@field sound? string nil = no sound. Core/Sounds.lua owns the value format
+---@field sound? string nil = no sound. BR.Sounds owns the value format
 ---@field sounds table<string, string> Per-entry override: nil inherits `sound`
 ---@field custom table<string, ExternalCustomEntry> The player's own entries, keyed like the curated ones
 
@@ -72,6 +73,7 @@ local BR = ns
 ---@field detachedIcons? DetachedIcons
 ---@field buffSounds? table<string, string>
 ---@field readyCheckOnlyOverrides? table<string, boolean>
+---@field groupCast? table<string, boolean> Buff key -> cast the group rank that uses a reagent
 ---@field rememberedConsumables? table<number, table<string, number>> Spec ID -> category -> spell ID
 ---@field customAnchorFrames? string[]
 ---@field position? CategoryPosition
@@ -79,8 +81,7 @@ local BR = ns
 ---@type BRProfile
 BR.defaults = {
     enabledBuffs = {},
-    -- User-defined loadout reminders (talent / loadout / equipment-set mismatch),
-    -- keyed by generated rule key.
+    -- User loadout reminders for a talent, a talent loadout, or an equipment set, by rule key.
     loadoutReminders = {},
     showOnlyInGroup = false,
     hideWhileResting = false,
@@ -89,9 +90,10 @@ BR.defaults = {
     buffTrackingMode = "all",
     -- Per-context tracking overrides: each is a tracking mode, or "default" for
     -- no override. When several apply at once, the most restrictive mode wins.
-    outsideInstancesMode = "self_only",
+    -- Forever players level in open-world groups, so buffs on group mates matter there.
+    outsideInstancesMode = BR.ByClient({ retail = "self_only", forever = "my_buffs" }),
     combatMode = "default",
-    levelingMode = "my_buffs",
+    levelingMode = BR.ByClient({ retail = "my_buffs", forever = "default" }),
     hideAllInVehicle = false,
     hideWhileMounted = false,
     hideInLegacyInstances = true,
@@ -99,37 +101,34 @@ BR.defaults = {
     showMissingCountOnly = false,
     petPassiveOnlyInCombat = false,
     bronzeHideInCombat = false,
-    druidIgnoreTravelForm = true, -- hide the wrong-form reminder while traveling/mounted
+    druidIgnoreTravelForm = true, -- hide the wrong form reminder in travel form or on a mount
     optionsPanelZoom = 100, -- percent
     showLoginMessages = true,
     requestBuffInChat = true,
     chatRequestCooldown = true,
     chatRequestMessages = {},
 
-    -- DK runeforge preferences, keyed by spec ID.
-    -- No runes selected = no reminder for that spec (implicit disable)
+    -- DK runeforge preferences, keyed by spec ID. A spec with no rune selected shows no reminder.
     dkRunePreferences = {
-        [250] = { mainhand = { [6241] = true } }, -- Blood: Sanguination
-        [251] = {
+        [Spec.DeathKnightBlood] = { mainhand = { [6241] = true } }, -- Sanguination
+        [Spec.DeathKnightFrost] = {
             mainhand = { [3368] = true }, -- 2H: Fallen Crusader
             dw_mainhand = { [3370] = true }, -- DW MH: Razorice
             dw_offhand = { [3368] = true }, -- DW OH: Fallen Crusader
         },
-        [252] = { mainhand = { [6245] = true } }, -- Unholy: Apocalypse
+        [Spec.DeathKnightUnholy] = { mainhand = { [6245] = true } }, -- Apocalypse
     },
 
     -- Rogue poison preferences: ordered list per category, array index = priority (1 = highest).
-    -- Shared with Data/Buffs.lua; DeepCopyDefault produces an independent per-profile copy.
-    roguePoisonPreferences = BR.DEFAULT_POISON_PREFERENCES,
+    -- Shared with the buff tables. Each profile gets its own copy from the AceDB defaults.
+    roguePoisonPreferences = BR.BuffData.poisonDefaults,
 
     minimap = {
         hide = true,
     },
 
-    -- Externals: a present-based display, the inverse of the reminder pipeline.
-    -- Rendered by Blizzard via an AuraContainer, so it works for auras the addon is
-    -- not allowed to read. Purely additive schema - DeepCopyDefault seeds it, so
-    -- no migration is needed.
+    -- Externals: a display of present auras, the inverse of the reminder pipeline. The
+    -- game renders it through an AuraContainer, so it shows auras that the addon cannot read.
     externals = {
         -- Countdown size and direction have no `defaults` counterpart, so they
         -- always come from this table, even while the appearance inherits.
@@ -144,7 +143,7 @@ BR.defaults = {
         showSwipe = true,
         growDirection = "RIGHT",
         -- The game draws the tooltip, so it names the aura the addon cannot read.
-        -- Off keeps the icons out of the mouse's way.
+        -- Off by default, so the icons do not catch the mouse.
         showTooltips = false,
         showCasterName = false,
         casterNameSize = 12,
@@ -158,27 +157,34 @@ BR.defaults = {
         custom = {},
     },
 
-    -- Global defaults (inherited by categories unless overridden)
+    -- Global defaults. A category inherits them unless it overrides them.
     ---@type DefaultSettings
     defaults = {
         -- Appearance
         iconSize = 64,
-        -- iconWidth: nil = same as iconSize (square). Set explicitly for non-square icons.
-        textSize = 20,
+        -- iconWidth is absent: nil means the same as iconSize.
+        -- Text sizes count screen pixels.
+        countTextSize = BR.ByClient({ retail = 20, forever = 20 }),
+        missingTextSize = BR.ByClient({ retail = 12, forever = 13 }), -- "NO X" labels
+        captionTextSize = BR.ByClient({ retail = 16, forever = 16 }), -- BUFF! and loadout names below the icon
         textOutline = "OUTLINE",
         slugOutline = true,
         iconAlpha = 1,
         textAlpha = 1,
         textColor = { 1, 1, 1 },
-        spacing = 0.2, -- multiplier of iconSize
-        iconZoom = 0, -- percentage (additional zoom on top of base TEXCOORD_INSET crop)
+        spacing = BR.ByClient({ retail = 8, forever = 4 }), -- px
+        iconZoom = 0, -- percent, on top of the TEXCOORD_INSET crop
         borderSize = 2,
         growDirection = "CENTER", -- "LEFT", "CENTER", "RIGHT", "UP", "DOWN"
+        iconStyle = BR.ByClient({ retail = "modern", forever = "blizzard" }),
         -- Behavior (glow settings)
         showExpirationGlow = false,
         showMissingGlow = false,
-        expirationThreshold = 15, -- minutes
-        preKeyThreshold = 0, -- minutes (0 = off); used in M0 before inserting a keystone
+        expirationThreshold = BR.ByClient({ retail = 15, forever = 5 }), -- minutes
+        expirationShare = 25, -- percent of a buff duration, capped by expirationThreshold
+        preKeyThreshold = 0, -- minutes (0 = off), in a Mythic 0 dungeon before a keystone starts
+        countdownStyle = "seconds",
+        roundMinutesUp = true,
         glowType = 2, -- BR.Glow.Type: Pixel=1, AutoCast=2, Border=3, Proc=4 (expiring default)
         glowSize = 2,
         showConsumablesWithoutItems = true,
@@ -198,23 +204,38 @@ BR.defaults = {
         healthstoneVisibility = "readyCheck",
         healthstoneThreshold = 1,
         healthstoneLowStock = false,
-        repairThreshold = 20, -- percent; repair reminder shows below this durability
+        repairThreshold = 20, -- percent: the repair reminder shows below this durability
         repairHideInCombat = true,
-        soulstoneVisibility = "readyCheck",
-        soulstoneHideCooldown = false,
-        -- soulstonePinnedTarget: deliberately absent - nil means "no pin" (set via BuffPanel drawer)
+        reagentThresholds = {}, -- WoW Forever
+        reagentRestedOnly = true,
+        reagentDropWarning = true, -- WoW Forever
+        campLightFire = true, -- WoW Forever: the camp reminder also asks for a campfire kit
+        ammoThresholdStacks = 1, -- hunters: the ammo reminder shows below this many stacks
+        ammoThresholdShots = 20, -- other classes: the ammo reminder shows below this many shots
+        groupCastMin = 2, -- group members who lack a buff before the click casts its group version
+        driveByGreeting = "none",
+        -- driveByWhisper and driveByEmoteText are absent: nil means the localized default text.
+        driveByEmote = "WAVE",
+        driveByAllowPvP = false,
+        soulstoneVisibility = BR.SOULSTONE_DEFAULT_VISIBILITY,
+        soulstoneHideCooldown = BR.ByClient({ retail = false, forever = true }),
+        -- soulstonePinnedTarget is absent: nil means no pin.
         consumableDisplayMode = "sub_icons",
-        consumableTextScale = 25,
+        itemTextSize = BR.ByClient({ retail = 15, forever = 16 }),
         consumableBadgeOnSubIcons = false,
         hideConsumableLabels = false,
-        showConsumableTooltips = false,
-        rightClickSnooze = true,
+        clickable = true,
+        clickableHighlight = true,
+        showDescriptionTooltips = false,
+        rightClickMenu = true,
+        subIconReveal = "hover",
+        subIconSide = "BOTTOM",
         hideLegacyConsumables = true,
         preferReusableRunes = false,
-        feastAtPlayer = true,
+        placeAtPlayer = true,
         petDisplayMode = "generic", -- "generic" or "expanded"
         petLabels = true,
-        petLabelScale = 100,
+        petLabelSize = 11,
         petSpecIconOnHover = true,
         petLabelClasses = {
             HUNTER = true,
@@ -225,31 +246,102 @@ BR.defaults = {
         useFelDomination = false,
         -- Allowed warlock demons per content row (WARLOCK_DEMON_CHOICES keys). A row
         -- with none allows all demons. Demonology with Felguard talented ignores it.
-        warlockDemons = {
-            world = { felhunter = true },
-            dungeon = { felhunter = true },
-            raid = { imp = true, felhunter = true, sayaad = true },
-            pvp = { felhunter = true },
-        },
+        -- WoW Forever rows allow a demon below level 30, where Felhunter is not learned.
+        warlockDemons = BR.ByClient({
+            retail = {
+                world = { felhunter = true },
+                dungeon = { felhunter = true },
+                raid = { imp = true, felhunter = true, sayaad = true },
+                pvp = { felhunter = true },
+            },
+            forever = {
+                world = { imp = true, voidwalker = true, succubus = true, felhunter = true },
+                dungeon = { imp = true, felhunter = true },
+                raid = { imp = true, succubus = true },
+                pvp = { succubus = true, felhunter = true },
+            },
+        }),
+        -- The demon to sacrifice in each talent group (WoW Forever), at most one.
+        -- The Imp gives +Shadow damage and costs no Soul Shard. An empty row uses the preferred demon.
+        warlockSacrificeDemons = BR.ByClient({
+            retail = BR.NONE,
+            forever = { spec1 = { imp = true }, spec2 = { imp = true } },
+        }),
+        -- The stone of each talent group (WoW Forever), at most one. An empty row accepts either stone.
+        warlockStones = BR.ByClient({
+            retail = BR.NONE,
+            forever = { spec1 = {}, spec2 = {} },
+        }),
         warlockWrongDemon = true,
-        -- Per-text-item size override, as a percentage of the icon size. An
-        -- absent key follows consumableTextScale. Like every key in this table,
-        -- the __index metatable serves it and DeepCopyDefault never copies it
-        -- into the profile, so write it only through BR.Config.Set - a direct
-        -- write lands in this shared table and leaks across profiles.
+        -- The imbue that a click casts in each talent group (WoW Forever), at most one. An empty
+        -- row casts the first known imbue.
+        shamanImbues = BR.ByClient({
+            retail = BR.NONE,
+            forever = { spec1 = { windfury = true }, spec2 = { windfury = true } },
+        }),
+        -- The blessings of each class (WoW Forever), in priority order. A member gets the
+        -- first one that no other paladin gives them. Every slot holds a value, so that
+        -- AceDB cannot fill a slot that the user emptied.
+        paladinBlessingsByClass = BR.ByClient({
+            retail = BR.NONE,
+            forever = {
+                WARRIOR = { "might", "kings", false },
+                ROGUE = { "might", "kings", false },
+                HUNTER = { "kings", "wisdom", false },
+                MAGE = { "wisdom", "kings", false },
+                WARLOCK = { "wisdom", "kings", false },
+                PRIEST = { "wisdom", "kings", false },
+                DRUID = { "wisdom", "kings", false },
+                SHAMAN = { "wisdom", "kings", false },
+                PALADIN = { "wisdom", "kings", false },
+            },
+        }),
+        -- WoW Forever: "self" checks and blesses only the player.
+        paladinBlessingScope = BR.ByClient({ retail = BR.NONE, forever = "group" }),
+        -- The tracking spells that the reminder offers (WoW Forever), per kind.
+        trackingSpells = BR.ByClient({
+            retail = BR.NONE,
+            forever = {
+                profession = { herbs = true, minerals = true },
+                racial = { treasure = true },
+                class = {},
+            },
+        }),
+        -- The paladin auras of each content row (WoW Forever): the main aura, then the
+        -- backup. An empty row accepts any aura. Every slot holds a value, so that AceDB
+        -- cannot fill a slot that the user emptied.
+        paladinAuraOrder = BR.ByClient({
+            retail = BR.NONE,
+            forever = {
+                world = { false, false },
+                dungeon = { false, false },
+                raid = { false, false },
+                pvp = { false, false },
+            },
+        }),
+        -- thornsRequest is absent: nil means off.
+        battleShoutWithoutRage = BR.ByClient({ retail = BR.NONE, forever = "combat" }),
+        battleShoutSeconds = 15, -- WoW Forever: the Battle Shout reminder warns this many seconds before the end
+        righteousFuryShow = BR.ByClient({ retail = BR.NONE, forever = "tank" }),
+        -- The armor that the icon shows and a click casts in each content row (WoW Forever), at most one.
+        mageArmors = BR.ByClient({
+            retail = BR.NONE,
+            forever = {
+                world = { ice = true },
+                dungeon = { mage = true },
+                raid = { mage = true },
+                pvp = { ice = true },
+            },
+        }),
+        -- Size override of each text item in screen pixels. An absent key follows itemTextSize.
         textSizes = {},
-        -- Per-text-item placement (zone + pixel nudge). See Core/TextPositions.lua
-        -- for zone constants. Defaults preserve the prior hard-coded anchors so
-        -- existing users see no visual change until they edit a value.
+        -- Placement of each text item: a zone plus a pixel nudge.
         textPositions = {
             count = { zone = "INSIDE_C", offsetX = 0, offsetY = 0 },
             stackCount = { zone = "INSIDE_BR", offsetX = 0, offsetY = 0 },
             statLabel = { zone = "INSIDE_TL", offsetX = 0, offsetY = 0 },
             badge = { zone = "INSIDE_L", offsetX = 0, offsetY = 0 },
             buffReminder = { zone = "BELOW_C", offsetX = 0, offsetY = 0 },
-            -- petLabel: BELOW_C baseline is dy=-4; prior hard-coded anchor was
-            -- dy=-2, so a +2 offsetY keeps the visual identical for users who
-            -- never touch this setting.
             petLabel = { zone = "BELOW_C", offsetX = 0, offsetY = 2 },
         },
     },
@@ -281,7 +373,8 @@ BR.defaults = {
             },
         },
         targeted = {
-            openWorld = false,
+            -- Forever druids keep Thorns on themselves while leveling in the open world.
+            openWorld = BR.ByClient({ retail = false, forever = true }),
             dungeon = true,
             scenario = true,
             raid = true,
@@ -326,7 +419,8 @@ BR.defaults = {
             hideInPvPMatch = false,
         },
         consumable = {
-            openWorld = false,
+            -- Forever players use food, stones and poisons while leveling in the open world.
+            openWorld = BR.ByClient({ retail = false, forever = true }),
             dungeon = true,
             scenario = true,
             raid = true,
@@ -351,6 +445,8 @@ BR.defaults = {
                 normal = true,
                 heroic = true,
                 mythic = true,
+                raid40 = true,
+                raid20 = true,
             },
         },
     },
@@ -359,80 +455,61 @@ BR.defaults = {
     categorySettings = {
         main = {
             position = { point = "CENTER", x = 0, y = 200 },
-            -- main frame always uses defaults for appearance/behavior
+            -- The main frame always uses the global defaults for appearance and behavior.
         },
         raid = {
             position = { point = "CENTER", x = 0, y = 260 },
             useCustomAppearance = false,
             showBuffReminder = true,
             split = false,
-            clickable = true,
-            clickableHighlight = true,
             priority = 1,
         },
         presence = {
             position = { point = "CENTER", x = 0, y = 220 },
             useCustomAppearance = false,
             split = false,
-            clickable = true,
-            clickableHighlight = true,
             priority = 2,
         },
         targeted = {
             position = { point = "CENTER", x = 0, y = 180 },
             useCustomAppearance = false,
             split = false,
-            clickable = true,
-            clickableHighlight = true,
             priority = 3,
         },
         self = {
             position = { point = "CENTER", x = 0, y = 140 },
             useCustomAppearance = false,
             split = false,
-            clickable = true,
-            clickableHighlight = true,
             priority = 4,
         },
         pet = {
             position = { point = "CENTER", x = 0, y = 100 },
             useCustomAppearance = false,
             split = false,
-            clickable = true,
-            clickableHighlight = true,
             priority = 5,
         },
         consumable = {
             position = { point = "CENTER", x = 0, y = 60 },
             useCustomAppearance = false,
             split = false,
-            clickable = true,
-            clickableHighlight = true,
-            subIconSide = "BOTTOM",
             priority = 6,
         },
         utility = {
             position = { point = "CENTER", x = 0, y = -60 },
             useCustomAppearance = false,
             split = false,
-            clickable = true,
-            clickableHighlight = true,
             priority = 9,
         },
         custom = {
             position = { point = "CENTER", x = 0, y = 20 },
             useCustomAppearance = false,
             split = false,
-            clickable = false,
-            clickableHighlight = true,
             priority = 7,
         },
         loadout = {
             position = { point = "CENTER", x = 0, y = -20 },
             useCustomAppearance = false,
             split = false,
-            clickable = true,
-            clickableHighlight = true,
             priority = 8,
         },
     },

@@ -1,5 +1,4 @@
-## Interface: 120105
-# WOW_INTERFACE_TARGETS: standard
+## Interface: 120105, 16001
 ## Title: BuffReminders
 ## Notes: Track missing buffs at a glance
 ## Author: zerbi
@@ -31,7 +30,7 @@ Libs\LibDataBroker-1.1\LibDataBroker-1.1.lua
 Libs\LibDBIcon-1.0\lib.xml
 Libs\AceDB-3.0\AceDB-3.0.lua
 Libs\LibDualSpec-1.0\LibDualSpec-1.0.lua
-Libs\LibSpecialization\LibSpecialization.lua
+Libs\LibSpecialization\LibSpecialization.lua [AllowLoadGameType standard]
 
 Locales\enUS.lua
 Locales\deDE.lua
@@ -46,46 +45,90 @@ Locales\zhCN.lua
 Locales\zhTW.lua
 
 Core\Core.lua
-Core\Restrictions.lua
+Core\GameIds.lua
+UI\Theme.lua
+Context\Restrictions.lua
 Core\TextPositions.lua
-Core\Profiles.lua
-Core\Migrations.lua
-Core\GameContext.lua
-Data\Buffs.lua
+Core\Settings\Profiles.lua
+Core\Settings\Migrations.lua
+Data\Retail\Consumables.lua
+Data\Retail\Buffs.lua
+Data\Forever\Consumables.lua
+Data\Forever\Buffs.lua
+Context\GameContext.lua
+Context\Icons.lua
+Data\BuffIndex.lua
 Data\Defaults.lua
 Data\Beneficiaries.lua
-Data\ConsumableItems.lua
-Data\Pets.lua
 Data\Externals.lua
 Data\AlertSounds.lua
-Core\Sounds.lua
-Core\ChatRequest.lua
-Core\ConsumableMemory.lua
-Core\TargetMemory.lua
-Core\TalentLoadoutEx.lua
-Core\Loadouts.lua
-Core\LoadoutActions.lua
-Core\State.lua
+Core\Settings\Sounds.lua
+Core\Settings\UserBuffs.lua
+Reminders\ChatRequest.lua
+Context\ConsumableMemory.lua
+Reminders\TargetMemory.lua
+Reminders\Loadouts\TalentLoadoutEx.lua
+Reminders\Loadouts\Loadouts.lua
+Reminders\Loadouts\LoadoutActions.lua
+Reminders\Visibility.lua
+Reminders\ClassChoices.lua
+Context\GameContext\Spells.lua
+Context\GameContext\Items.lua
+Context\GameContext\Stances.lua
+Context\GameContext\Pets.lua
+Context\GameContext\Equipment.lua
+Context\GameContext\Weapons.lua
+Context\GameContext\Roster.lua
+Context\GameContext\Eating.lua
+Context\Ranks.lua
+Reminders\Rules\StanceRules.lua
+Reminders\Rules\PetHelpers.lua
+Context\Auras.lua
+Reminders\BuffTargets.lua
+Reminders\TrackingMode.lua
+Reminders\Reminders.lua
+Reminders\Categories\_Shared.lua
+Reminders\Categories\Raid.lua
+Reminders\Categories\Self.lua
+Reminders\Categories\Utility.lua
+Reminders\Categories\Presence.lua
+Reminders\Categories\Targeted.lua
+Reminders\Categories\Pet.lua
+Reminders\Categories\Consumable.lua
+Reminders\Categories\Custom.lua
+Reminders\Categories\Loadout.lua
+Reminders\ClickActions.lua
+Reminders\Rules\DriveBy.lua
+Reminders\Rules\Tracking.lua
+Reminders\Rules\Reagents.lua
+Reminders\Scheduler.lua
+UI\ZoneAxes.lua
 UI\Components.lua
 UI\Glow.lua
-Display\Icons.lua
 Display\Fonts.lua
+Display\Pixels.lua
+Display\TextAnchors.lua
+Display\CountdownText.lua
 Display\Display.lua
-Core\ImportExport.lua
+Core\Settings\ImportExport.lua
 Display\Movers.lua
+Display\SubIcons.lua
 Display\SecureButtons.lua
 Display\AuraTracker.lua
 Display\AuraSounds.lua
 Display\Debug.lua
 Core\Bootstrap.lua
+Core\Commands.lua
 Options\Context.lua
 Options\WhatsNew.lua
 Options\Dialogs\Glow.lua
 Options\Dialogs\CustomBuff.lua
 Options\Dialogs\CustomBuffShare.lua
+Options\Dialogs\AuraPicker.lua
 Options\Dialogs\LoadoutReminder.lua
 Options\Dialogs\RoguePoison.lua
 Options\Dialogs\Runeforge.lua
+Options\Dialogs\Reagents.lua
 Options\Dialogs\BuffPanel.lua
 Options\Pages\Defaults.lua
 Options\Pages\Visibility.lua
