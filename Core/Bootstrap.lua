@@ -54,12 +54,7 @@ bootstrapFrame:SetScript("OnEvent", function(_, event, arg1)
     end
     BR.UserBuffs.RebuildLoadout()
 
-    -- A fresh install acknowledges every current what's-new cohort, because
-    -- nothing is new to a new user. An upgrade starts with an empty set, so the
-    -- additions of this release light up.
-    if isFirstInstall then
-        BR.Options.WhatsNew.MarkSeen()
-    end
+    BR.Options.WhatsNew.Initialize(isFirstInstall)
 
     -- The glow registry reads the profile and the custom-buff array, so it must build after both.
     BR.GameContext.RebuildGlowRegistry()
@@ -148,21 +143,33 @@ bootstrapFrame:SetScript("OnEvent", function(_, event, arg1)
         if isFirstInstall then
             print("|cff00ccffBuffReminders:|r " .. L["Display.LoginFirstInstall"])
         end
-        -- Dead key: no notice reads it.
+        -- Dead keys: nothing reads them.
         glob.snoozeNoticeShown = nil
+        glob.seenVersions = nil
+        -- A change notice shows once per account. A nil text skips it on this client.
+        local notices = {
+            { flag = "casterNameNoticeShown", text = L["Display.LoginCasterName"] },
+            { flag = "reminderMenuNoticeShown", text = L["Display.LoginSnooze"] },
+            {
+                flag = "smartModeNoticeShown",
+                text = BR.ByClient({ retail = BR.NONE, forever = L["Display.LoginSmartMode"] }),
+            },
+        }
         if isFirstInstall then
             -- A fresh install has no earlier behavior to explain. Skip the change notices.
-            glob.reminderMenuNoticeShown = true
-            glob.casterNameNoticeShown = true
+            for _, notice in ipairs(notices) do
+                glob[notice.flag] = true
+            end
             return
         end
-        if BR.profile.showLoginMessages ~= false and not glob.casterNameNoticeShown then
-            glob.casterNameNoticeShown = true
-            print("|cff00ccffBuffReminders:|r " .. L["Display.LoginCasterName"])
+        if not BR.profile.showLoginMessages then
+            return
         end
-        if BR.profile.showLoginMessages ~= false and not glob.reminderMenuNoticeShown then
-            glob.reminderMenuNoticeShown = true
-            print("|cff00ccffBuffReminders:|r " .. L["Display.LoginSnooze"])
+        for _, notice in ipairs(notices) do
+            if notice.text and not glob[notice.flag] then
+                glob[notice.flag] = true
+                print("|cff00ccffBuffReminders:|r " .. notice.text)
+            end
         end
     end)
 

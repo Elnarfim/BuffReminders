@@ -108,13 +108,6 @@ local function PaintRow(row)
         SetTextColor(row.name, Theme.menuItem.textHover)
     else
         row.bg:SetColorTexture(0, 0, 0, 0)
-
-        row.bar = row:CreateTexture(nil, "BORDER")
-        row.bar:SetPoint("TOPLEFT")
-        row.bar:SetPoint("BOTTOMLEFT")
-        row.bar:SetWidth(2)
-        BR.SetThemeColorTexture(row.bar, Theme.menuItem.selected)
-        row.bar:Hide()
         SetTextColor(row.name, Theme.menuItem.text)
     end
     row.bar:SetShown(selected)
@@ -236,6 +229,13 @@ local function AcquireRow(index)
     row.bg = row:CreateTexture(nil, "BACKGROUND")
     row.bg:SetAllPoints()
     row.bg:SetColorTexture(0, 0, 0, 0)
+
+    row.bar = row:CreateTexture(nil, "BORDER")
+    row.bar:SetPoint("TOPLEFT")
+    row.bar:SetPoint("BOTTOMLEFT")
+    row.bar:SetWidth(2)
+    BR.SetThemeColorTexture(row.bar, Theme.menuItem.selected)
+    row.bar:Hide()
 
     row.icon = CreateBuffIcon(row, ICON_SIZE)
     row.icon:SetPoint("LEFT", 4, 0)
@@ -391,7 +391,7 @@ local function Populate()
     end
     scrollFrame:SetVerticalScroll(0)
 
-    if BR.Reminders.IsRestricted() then
+    if BR.Restrictions.AurasRestricted() then
         ShowEmpty(L["AuraPicker.Restricted"])
         return
     end
@@ -512,7 +512,7 @@ local function EnsureShell()
     title = shell:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
     BR.ApplyTitleColor(title)
     title:SetPoint("TOP", 0, -12)
-    BR.Options.Helpers.AddCloseButton(shell)
+    BR.AddCloseButton(shell)
 
     ColumnHeader(shell, "AuraPicker.SpellID"):SetPoint("TOPLEFT", MARGIN + ID_X, -COLUMNS_TOP)
     ColumnHeader(shell, "AuraPicker.Name"):SetPoint("TOPLEFT", MARGIN + NAME_X, -COLUMNS_TOP)

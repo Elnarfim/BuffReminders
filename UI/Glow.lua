@@ -45,12 +45,12 @@ end
 
 ---@param frame table
 ---@param key string Namespaces the border state on the frame
----@param color number[]|nil {r, g, b [, a]}, nil for DEFAULT_COLOR
+---@param color RGBA|nil nil for DEFAULT_COLOR
 ---@param thickness? number In pixels
 ---@param xOffset? number Outward offset on each side
 ---@param yOffset? number Outward offset on each side
 ---@param animDuration? number Pulse duration in seconds
-function BR.Glow.PulsingBorderStart(frame, key, color, thickness, xOffset, yOffset, animDuration)
+local function PulsingBorderStart(frame, key, color, thickness, xOffset, yOffset, animDuration)
     color = color or BR.Glow.DEFAULT_COLOR
     local cr, cg, cb, ca = color[1] or 1, color[2] or 1, color[3] or 1, color[4] or 1
     local host = GetHost(frame)
@@ -139,7 +139,7 @@ end
 
 ---@param frame table
 ---@param key string Must match the key used in PulsingBorderStart
-function BR.Glow.PulsingBorderStop(frame, key)
+local function PulsingBorderStop(frame, key)
     local host = frame._brGlowHost
     if not host then
         return
@@ -191,10 +191,10 @@ local Types = {
         name = L["Glow.Border"],
         Start = function(f, color, key, size, xOff, yOff, params)
             local p = params or EMPTY_PARAMS
-            BR.Glow.PulsingBorderStart(f, key, color, size, xOff, yOff, p.frequency)
+            PulsingBorderStart(f, key, color, size, xOff, yOff, p.frequency)
         end,
         Stop = function(f, key)
-            BR.Glow.PulsingBorderStop(f, key)
+            PulsingBorderStop(f, key)
         end,
     },
     [GlowType.Proc] = {
@@ -256,7 +256,7 @@ end
 
 ---@param frame table
 ---@param typeIndex number A BR.Glow.Type value
----@param color number[]|nil {r, g, b, a}, nil for the library color
+---@param color RGBA|nil nil for the library color
 ---@param key string Unique per glow instance on the frame
 ---@param size? number Thickness or scale, by type
 ---@param xOffset? number Outward offset on each side
@@ -335,8 +335,8 @@ end
 -- HIGH-LEVEL GLOW FUNCTIONS
 -- ============================================================================
 
----@param a number[]|nil
----@param b number[]|nil
+---@param a RGBA|nil
+---@param b RGBA|nil
 ---@return boolean
 local function ColorsEqual(a, b)
     if a == b then

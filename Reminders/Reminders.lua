@@ -33,7 +33,6 @@ local BR = ns
 ---@field noClick boolean?                    -- The click casts nothing
 
 local tinsert = table.insert
-local tostring = tostring
 local GetTime = GetTime
 
 local TargetMemory = BR.TargetMemory
@@ -62,11 +61,9 @@ local IsBuffEnabled = BR.Config.IsBuffEnabled
 
 ---@class Reminders
 ---@field entries table<string, ReminderEntry>
----@field lastUpdate number
 ---@field hideReason HideAllReason? Why the last Compute hid every frame
 local Reminders = {
     entries = {},
-    lastUpdate = 0,
 }
 
 local playerClass = GameContext.PLAYER_CLASS
@@ -281,13 +278,6 @@ end
 -- ============================================================================
 -- BUFF STATE API
 -- ============================================================================
-
----Get a single entry by key
----@param key string
----@return ReminderEntry?
-function Reminders.GetEntry(key)
-    return Reminders.entries[key]
-end
 
 ---@class VisibleEntryList: { [integer]: ReminderEntry }
 ---@field _sorted? boolean True when the entries are already in sortOrder
@@ -533,6 +523,7 @@ end
 ---@field detect fun(buff: BuffDef, ctx: RefreshContext, out: EmitRecord)
 ---@field decorate? fun(buff: BuffDef, ctx: RefreshContext, entry: ReminderEntry) Runs after a shown emit
 ---@field onGroupAura? fun(unit: string) Runs on each UNIT_AURA of a group unit, before the payload check
+---@field reachChanged? fun(): boolean Whether a recorded cast-range answer differs now. Reads no aura
 ---@field groupSpells? fun(add: SpellSink) Passes add each spell ID that the category reads on group members. Runs
 ---once, at registration
 
@@ -671,6 +662,7 @@ local function Refresh(refreshMode)
     end
     refreshMode = refreshMode or "full"
     local groupOnly = refreshMode == "group"
+    BR.Reach.ClearWatched()
     nextTimedChangeIn = nil
     -- A callback that threw in the previous refresh can leave the record filled.
     ClearEmitRecord()
@@ -703,7 +695,7 @@ local function Refresh(refreshMode)
     local ctx = refreshCtx
     ctx.db = db
     ctx.restricted = isAuraRestricted
-    ctx.hideExpiring = isAuraRestricted and db.hideExpiringInCombat
+    ctx.hideExpiring = GameContext.IsInCombat() and db.hideExpiringInCombat
     ctx.competitivePvP = IsInCompetitivePvP()
     ctx.trackingMode = TrackingMode.Effective(db)
 
@@ -760,8 +752,6 @@ local function Refresh(refreshMode)
         ---@diagnostic disable-next-line: inject-field
         list._sorted = sorted
     end
-
-    Reminders.lastUpdate = GetTime()
 end
 
 ---Start a snooze. A new snooze replaces the snooze of the same scope and id.
@@ -784,12 +774,12 @@ end
 ---@type fun(): boolean
 Reminders.IsRestricted = BR.Restrictions.AurasRestricted
 
----@alias HideAllReason "dead"|"decorDuel"|"solo"|"resting"|"combat"|"vehicle"|"mounted"|"legacyInstance"|"leveling"
+---@alias HideAllReason "dead"|"decorDuel"|"solo"|"resting"|"combat"|"vehicle"|"taxi"|"mounted"|"legacyInstance"|"leveling"
 
 ---The reason to hide every display frame, or nil to show them. Safe to call every render pass.
 ---@param db BRProfile
 ---@return HideAllReason?
-function Reminders.GetHideAllReason(db)
+local function GetHideAllReason(db)
     if GameContext.IsDeadOrGhost() then
         return "dead"
     end
@@ -800,7 +790,7 @@ function Reminders.GetHideAllReason(db)
         return "solo"
     end
     -- A sleeping bag makes the player rest, but its countdown must stay visible.
-    if db.hideWhileResting and GameContext.IsResting() and not BR.BuffData.isRestingInBag() then
+    if db.hideWhileResting and GameContext.IsResting() and not Auras.SleepingBagRest() then
         return "resting"
     end
     if db.hideInCombat and GameContext.IsInCombat() then
@@ -809,7 +799,10 @@ function Reminders.GetHideAllReason(db)
     if db.hideAllInVehicle and GameContext.IsInVehicle() then
         return "vehicle"
     end
-    if db.hideWhileMounted and GameContext.IsMounted() then
+    if db.hideOnTaxi and GameContext.IsOnTaxi() then
+        return "taxi"
+    end
+    if db.hideWhileMounted and GameContext.IsMounted() and not GameContext.IsOnTaxi() then
         return "mounted"
     end
     if db.hideInLegacyInstances and GameContext.IsLegacyInstance() then
@@ -824,7 +817,7 @@ end
 ---@param refreshMode? RefreshMode
 function Reminders.Compute(refreshMode)
     refreshMode = refreshMode or "full"
-    Reminders.hideReason = Reminders.GetHideAllReason(BR.profile)
+    Reminders.hideReason = GetHideAllReason(BR.profile)
     if not Reminders.hideReason then
         Refresh(refreshMode)
     end
@@ -843,6 +836,18 @@ function Reminders.GroupAuraUpdateMatters(unit, updateInfo)
         end
     end
     return Auras.GroupPayloadMatters(unit, updateInfo)
+end
+
+---Whether a cast-range answer of the last refresh differs now. Safe to call each second.
+---@return boolean
+function Reminders.ReachChanged()
+    for _, handler in pairs(CategoryHandlers) do
+        local reachChanged = handler.reachChanged
+        if reachChanged and reachChanged() then
+            return true
+        end
+    end
+    return false
 end
 
 ---A countdown entry only reports progress toward a goal, so its click has nothing to do.

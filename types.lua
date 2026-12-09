@@ -30,6 +30,7 @@
 
 ---@alias TooltipText {title: string, desc?: (string|fun(): string), atlas?: string}
 ---@alias SpellID number|number[]
+---@alias RGBA [number, number, number, number?] Red, green, blue and an optional alpha, 0 to 1
 ---@alias SpellSink fun(spellID: number)
 ---@alias ClassName "WARRIOR"|"PALADIN"|"HUNTER"|"ROGUE"|"PRIEST"|"DEATHKNIGHT"|"SHAMAN"|"MAGE"|"WARLOCK"|"MONK"|"DRUID"|"DEMONHUNTER"|"EVOKER"
 ---@alias RoleType "TANK"|"HEALER"|"DAMAGER"
@@ -41,6 +42,9 @@
 ---@alias RefreshMode "full"|"group"
 -- What one cast of the buff covers: the party of the caster, or the whole raid.
 ---@alias BuffReach "party"|"raid"
+-- How the reminder tests that a click reaches a member. "spell": the range of the rank that the
+-- click casts. nil: visibility alone decides. BuffReach sets the group scope.
+---@alias BuffRangeCheck "spell"
 -- Who receives the buff. The category gives the default.
 --   group: every member who benefits needs a copy (raid default)
 --   anyone: one copy on any member covers the group (presence default)
@@ -62,8 +66,8 @@
 -- or a short buff. inCombat: also under the combat hide, for a buff that gets recast in combat. nil: the expiration
 -- settings decide.
 ---@alias ExpiryWarning "never"|"inCombat"
--- A key of the profile defaults that holds a warning lead in seconds.
----@alias LeadSettingKey "battleShoutSeconds"
+-- A key of the profile defaults that holds a warning lead in seconds. A nil value: the expiration settings decide.
+---@alias LeadSettingKey "battleShoutSeconds"|"sleepingBagSeconds"
 -- Action bar glow fallback while auras are restricted. nil: no fallback.
 ---@alias GlowMode "whenGlowing"|"whenNotGlowing"
 -- also: the entry window also lifts the ready-check gate. only: the reminder shows only in the entry window.
@@ -100,6 +104,7 @@
 ---@field defaultEnabled? boolean false: the buff ships disabled, and the user opts in
 ---@field chatRequestable? boolean A click asks for the buff in chat, for a player who cannot provide it
 ---@field castOnMissing? boolean The cast takes one target: the click casts on a member who lacks the buff
+---@field rangeCheck? BuffRangeCheck
 ---@field castBlocked? fun(unit: string): boolean True when an aura on the unit makes the cast fail. That unit counts
 ---as buffed
 ---@field renewBlocked? fun(unit: string): boolean True when the copy on the unit is stronger than the cast. The copy
@@ -114,7 +119,7 @@
 ---@field combatVisibility? CombatVisibility|fun(): CombatVisibility?
 ---@field predictedRemaining? fun(): number? Seconds left on the copy of the player while auras read secret. nil: the
 ---reminder hides
----@field expiryLead? LeadSettingKey The setting of the warning lead, in place of the lead from the expiration settings
+---@field expiryLead? LeadSettingKey The setting of the warning lead
 ---@field expiryWarning? ExpiryWarning
 ---@field classChoices? ClassChoiceGrid Each member wants a choice of their class list. The click casts the choice of
 ---the largest class set
@@ -177,6 +182,7 @@
 ---@field glowMode? GlowMode
 ---@field target? BuffTarget Default "ally"
 ---@field copies? BuffCopies Default "own"
+---@field rangeCheck? BuffRangeCheck
 ---@field targetHint? string Gray text after the remembered target name in the icon tooltip
 ---@field fallbackRole? RoleType With no remembered target, the click casts on the first member with this role
 ---@field levelRequired? number A caster in the group must have this level to count
@@ -256,6 +262,8 @@
 ---@field glowMode? GlowMode
 ---@field consumableCategory? string Key of the item list in BR.ConsumableData.items that the bag scan reads. nil: no
 ---bag items
+---@field stackSlots? table<number, ConsumableStackSlot[]> Aura spell ID to the slots that the aura takes. Set: the
+---items of the category stack, and the reminder shows while the bags hold an item whose slots no active aura takes
 ---@field freeConsumable? boolean Skip the content gates: the reminder shows wherever it is enabled
 ---@field suppressedByEntry? string Hide while the entry with this key is visible, also while it is snoozed
 ---@field defaultEnabled? boolean false: the buff ships disabled, and the user opts in
@@ -265,7 +273,7 @@
 ---@field ignoresReadyCheckFilter? boolean Ignore the ready-check-only filter of the consumable category. The content
 ---gates still apply
 ---@field expiryWarning? ExpiryWarning
----@field addedIn? string Version cohort for the what's-new dot
+---@field newTagExpires? string Last day of the what's-new tag on the row, as YYYY-MM-DD
 ---@field chatRequestable? boolean A click asks for the buff in chat, for a player who cannot provide it
 ---@field customCheck? fun(): boolean Replaces the aura and item checks. true: the reminder shows
 ---@field clickMacro? fun(spellID: number?): string Macro text of the click, when the bags hold no item of the category
@@ -376,7 +384,8 @@
 ---@field renewAuraID? number Aura that the chore gives. While customCheck is false, the reminder warns before the aura
 ---ends
 ---@field canRenew? fun(isRestricted: boolean): boolean Gates the warning on whether the player can do the chore now
----@field addedIn? string Version cohort for the what's-new dot
+---@field expiryLead? LeadSettingKey The setting of the warning lead
+---@field newTagExpires? string Last day of the what's-new tag on the row, as YYYY-MM-DD
 
 ---@class BuffTables
 ---@field raid RaidBuff[]
@@ -451,6 +460,22 @@
 -- Each client exports the same typed table from its file of the same name in Data/Retail and
 -- Data/Forever. A field must not accept nil: LuaLS skips the missing-field check on a nil-able field.
 
+-- The export of Externals.lua is BR.EXTERNALS, a TrackerEntry[]. Within a section, the
+-- entries are ordered by their English name, because the options page renders them unsorted.
+
+---@alias ExternalSection "personal"|"groupDefensives"|"minorGroupDefensives"|"boosts"|"movement"|"aggro"|"augmentation"
+
+---@class TrackerEntry
+---@field key string
+---@field spellIDs number[]
+---@field section? ExternalSection Options heading. A player's own entry has none
+---@field labelSpellID? number Names the entry after the granting ability, when the aura's own name misleads
+---@field labelSpellIDs? number[] Joins several names, for an effect the game names once per faction
+---@field name? string The player's own label
+---@field defaultSound? false
+---@field soundThrottle? number Seconds before the same spell ID plays again. AddAuraSound refuses a value above 5
+---@field custom? true
+
 ---@class BuffData
 ---@field buffTables BuffTables
 ---@field dkRuneforges DKRuneforge[]
@@ -460,7 +485,6 @@
 ---@field poisonDefaults table<string, PoisonPreference[]> Default poison order per column
 ---@field poisonColumns PoisonColumn[]
 ---@field repairSources RepairSources
----@field isRestingInBag fun(): boolean
 
 ---@class DKRuneforge
 ---@field enchantID number Permanent enchant ID, parsed from the weapon item link
@@ -490,8 +514,11 @@
 ---@field spellID number
 ---@field enabled boolean
 
+---Key of a poison column list in roguePoisonPreferences: lethal and nonLethal on retail, a hand on WoW Forever.
+---@alias PoisonColumnKey "lethal"|"nonLethal"|"mainHand"|"offHand"
+
 ---@class PoisonColumn
----@field key string Key of the column list in roguePoisonPreferences
+---@field key PoisonColumnKey
 ---@field label string
 
 ---@class RepairSources
@@ -513,6 +540,9 @@
 ---@field itemLabels boolean
 ---@field delveFood boolean
 ---@field legacyItems boolean
+
+---An effect that a stacking consumable raises. Two auras that take the same slot do not stack.
+---@alias ConsumableStackSlot "agility"|"strength"|"stamina"|"intellect"|"spirit"|"crit"|"maxHealth"|"armor"|"resistance"|"dodge"|"healing"|"healthRegen"|"manaRegen"|"physicalDamage"|"arcaneDamage"|"fireDamage"|"frostDamage"|"natureDamage"|"shadowDamage"|"holyDamage"
 
 ---@class ConsumableItemInfo
 ---@field label? string Stat abbreviation drawn on the icon

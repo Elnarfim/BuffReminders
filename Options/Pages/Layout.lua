@@ -26,8 +26,6 @@ local COL_PADDING = BR.Options.Constants.COL_PADDING
 local PAGE_TOP_PADDING = BR.Options.Constants.PAGE_TOP_PADDING
 local SCROLLBAR_WIDTH = BR.Options.Constants.SCROLLBAR_WIDTH
 
-local tinsert = table.insert
-
 local ALL_CATEGORIES = BR.AVAILABLE_CATEGORIES
 
 -- ============================================================================
@@ -120,7 +118,7 @@ local function CreateOrderArrowButton(parent, direction, onClick)
             style = styles.hover
         end
         BR.PaintSurface(surface, style)
-        local c = style.text --[[@as number[] ]]
+        local c = style.text --[[@as RGBA ]]
         arrow:SetVertexColor(c[1], c[2], c[3], c[4] or 1)
     end
     UpdateVisual()

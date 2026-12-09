@@ -7,6 +7,7 @@ local BR = ns
 local AsSpellList = BR.GameContext.Spells.AsList
 local FirstOwnedItem = BR.GameContext.Items.FirstOwned
 local RaidCategory = BR.RaidCategory
+local HandSlot = BR.HandSlot
 local GetMissingUnits = RaidCategory.GetMissingUnits
 local GetRenewTargets = RaidCategory.GetRenewTargets
 local GetChoiceState = RaidCategory.GetChoiceState
@@ -15,18 +16,18 @@ local TargetMemory = BR.TargetMemory
 local CustomItemMode = BR.CustomCategory.ItemMode
 local Roster = BR.GameContext.Roster
 local CastRange = Roster.CastRange
-local GetRaidSubgroups = Roster.GetRaidSubgroups
 local Plain = BR.Secret.Plain
-local IsInRaid = IsInRaid
+local Reach = BR.Reach
+local KnownRank = Reach.KnownRank
+local GroupCastMin = Reach.GroupCastMin
+local GroupCastRank = Reach.GroupCastRank
+local PickGroupTarget = Reach.PickGroupTarget
 local IsSpellKnown = C_SpellBook.IsSpellKnown
-local IsPlayerSpellKnown = BR.GameContext.Spells.IsKnown
 local GetWeaponSubclass = BR.GameContext.Equipment.GetWeaponSubclass
 local GetPlayerSpecId = BR.GameContext.GetPlayerSpecId
 local GetBagItems = BR.ConsumableMemory.GetBagItems
 local GetRemembered = BR.ConsumableMemory.GetRemembered
 local BUFF_KEY_TO_CATEGORY = BR.BUFF_KEY_TO_CATEGORY
-local INVSLOT_MAINHAND = INVSLOT_MAINHAND
-local INVSLOT_OFFHAND = INVSLOT_OFFHAND
 local tsort = table.sort
 local pairs = pairs
 local wipe = wipe
@@ -68,44 +69,32 @@ local function ValidUnitOfRole(role)
     return nil
 end
 
----@param ranks GroupCastRank[]
----@return number?
-local function GroupRank(ranks)
-    local groupRank = BR.Ranks and BR.Ranks.GroupRank
-    return groupRank and groupRank(ranks)
-end
-
----The first rank of the buff that the player knows. The ranks share one range.
----@param buff GroupBuff
----@return number?
-local function KnownRank(buff)
-    for _, id in ipairs(AsSpellList(buff.spellID)) do
-        if IsPlayerSpellKnown(id) then
-            return id
-        end
-    end
-    return nil
-end
-
 ---The unit in range whose renewal ends first, else the seed, which is not range-checked.
 ---@param units string[]
 ---@param remaining table<string, number>
 ---@param seed string?
 ---@param spellID number?
----@return string?
+---@return string? soonest
+---@return string? unmeasured The unit with an unmeasured range whose renewal ends first
 local function SoonestInRange(units, remaining, seed, spellID)
-    local soonest = seed
+    local soonest, unmeasured = seed, nil
     for i = 1, #units do
         local unit = units[i]
-        if (not soonest or remaining[unit] < remaining[soonest]) and CastRange(unit, spellID) == true then
-            soonest = unit
+        local reach = CastRange(unit, spellID)
+        if reach == true then
+            if not soonest or remaining[unit] < remaining[soonest] then
+                soonest = unit
+            end
+        elseif reach == nil and (not unmeasured or remaining[unit] < remaining[unmeasured]) then
+            unmeasured = unit
         end
     end
-    return soonest
+    return soonest, unmeasured
 end
 
 ---The player if listed, else the first missing member in range, else the renewal in
----range that ends first, else the first missing member whose range is unmeasured.
+---range that ends first, else the first missing member whose range is unmeasured, else
+---the renewal with an unmeasured range that ends first.
 ---@param buff GroupBuff
 ---@return string? unit nil: no member who lacks the buff or needs a renewal is in range
 local function MissingUnit(buff)
@@ -130,8 +119,11 @@ local function MissingUnit(buff)
             unmeasured = units[i]
         end
     end
-    local soonest = renew and renewUnits and SoonestInRange(renewUnits, renew.remaining, nil, spellID)
-    return soonest or unmeasured
+    if not (renew and renewUnits) then
+        return unmeasured
+    end
+    local soonest, unmeasuredRenew = SoonestInRange(renewUnits, renew.remaining, nil, spellID)
+    return soonest or unmeasured or unmeasuredRenew
 end
 
 ---Out of combat only: a pin or memory name compare reads unit identity.
@@ -174,7 +166,6 @@ function ClickActions.GetCastUnit(buff, category)
     if unit then
         return unit
     end
-    -- The memory of a tankOrSelf buff holds the tank that lacks it. With none, the player.
     if target == "tankOrSelf" then
         return "player"
     end
@@ -261,7 +252,7 @@ end
 
 ---Single-target cast of a click on a classChoices buff: the picked choice and its
 ---target. With no member missing, it renews the expiring choice that ends first on a
----member in range. If the target of a missing choice is unknown, only the choice
+---member in range, else on one whose range is unmeasured. If the target of a missing choice is unknown, only the choice
 ---that the player lacks is cast. nil = the click casts nothing.
 ---@param buff RaidBuff
 ---@return number? spellID
@@ -281,80 +272,17 @@ function ClickActions.GetChoiceCast(buff)
         end
         return buff.classChoices.castID(state.selfWanted), "player"
     end
-    unit = SoonestInRange(state.renewUnits, state.renewRemaining, unit)
+    local soonest, unmeasured = SoonestInRange(state.renewUnits, state.renewRemaining, unit)
+    unit = soonest or unmeasured
     if not unit then
         return nil
     end
     return buff.classChoices.castID(state.renewChoices[unit]), unit
 end
 
----@type fun(missing: string[], renew: RenewTargets?, spellID: number, minCount: number): string?, number?
-local PickGroupTarget
-do
-    -- Scratch tables by raid subgroup, reused on each pick.
-    local counts, targets = {}, {}
-
-    ---The target of a group rank: the player in a party. In a raid, the rank reaches the
-    ---subgroup of its target, so the target is a member in range of the subgroup with the
-    ---most members in range who lack the buff or need a renewal. The player's subgroup
-    ---wins a tie, then the lowest subgroup.
-    ---@param missing string[]
-    ---@param renew RenewTargets?
-    ---@param spellID number The group rank
-    ---@param minCount number
-    ---@return string? unit nil when no subgroup has minCount such members
-    ---@return number? group nil outside a raid
-    PickGroupTarget = function(missing, renew, spellID, minCount)
-        local renewUnits = renew and renew.units or missing
-        local missingCount = #missing
-        local total = missingCount + (renew and #renewUnits or 0)
-        local subgroups = IsInRaid() and GetRaidSubgroups()
-        local playerGroup = subgroups and subgroups.player
-        if subgroups and not playerGroup then
-            return nil
-        end
-        wipe(counts)
-        wipe(targets)
-        for i = 1, total do
-            local member = i <= missingCount and missing[i] or renewUnits[i - missingCount]
-            -- Outside a raid, every member is in the party of the player: subgroup 0.
-            local group = 0 ---@type number?
-            if subgroups then
-                group = subgroups[member]
-            end
-            if group and CastRange(member, spellID) == true then
-                counts[group] = (counts[group] or 0) + 1
-                targets[group] = targets[group] or member
-            end
-        end
-        local best
-        for group, count in pairs(counts) do
-            local bestCount = best and counts[best]
-            if
-                count >= minCount
-                and (
-                    not bestCount
-                    or count > bestCount
-                    or (count == bestCount and best ~= playerGroup and (group == playerGroup or group < best))
-                )
-            then
-                best = group
-            end
-        end
-        if not best then
-            return nil
-        end
-        if not subgroups then
-            return "player"
-        end
-        return best == playerGroup and "player" or targets[best], best
-    end
-end
-
 ---Highest group rank of the buff that the player knows and has the reagent for, and
----its target, when the user turned on the group cast and enough members in range lack
----the buff or need a renewal. A group rank reaches the party of its target, which in a
----raid is its subgroup. A classChoices buff casts the Greater rank of the picked choice
+---its target, when the user turned on the group cast and enough members that the rank
+---reaches lack the buff or need a renewal. A classChoices buff casts the Greater rank of the picked choice
 ---on a member of its class, because that rank reaches the whole class. Every counted
 ---member of the class must want the choice, because the Greater rank replaces the
 ---choice that the player gives each of them.
@@ -363,15 +291,13 @@ end
 ---@return string? unit
 ---@return number? group The raid subgroup that the rank reaches. nil outside a raid and for a classChoices buff
 function ClickActions.GetGroupCast(buff)
-    local enabled = BR.profile.groupCast
     local missingUnits = GetMissingUnits(buff.key)
-    local defaults = BR.profile.defaults
-    local minCount = defaults and defaults.groupCastMin or 2
-    if not (enabled and enabled[buff.key]) or not missingUnits then
+    if not missingUnits then
         return nil
     end
     if buff.classChoices then
-        if #missingUnits < minCount then
+        local minCount = GroupCastMin(buff)
+        if not minCount or #missingUnits < minCount then
             return nil
         end
         local unit, choice, count = PickChoiceTarget(buff.key)
@@ -385,18 +311,18 @@ function ClickActions.GetGroupCast(buff)
         then
             return nil
         end
-        local spellID = choice.groupCast and GroupRank(choice.groupCast)
+        local spellID = GroupCastRank(buff, choice.groupCast)
         if not spellID then
             return nil
         end
         return spellID, unit
     end
-    local renew = GetRenewTargets(buff.key)
-    if #missingUnits + (renew and #renew.units or 0) < minCount then
+    local spellID, minCount = GroupCastRank(buff, buff.groupCast)
+    if not spellID or not minCount then
         return nil
     end
-    local spellID = buff.groupCast and GroupRank(buff.groupCast)
-    if not spellID then
+    local renew = GetRenewTargets(buff.key)
+    if #missingUnits + (renew and #renew.units or 0) < minCount then
         return nil
     end
     local unit, group = PickGroupTarget(missingUnits, renew, spellID, minCount)
@@ -426,7 +352,7 @@ end
 ---@param key string
 ---@param unit string
 ---@return boolean
-function ClickActions.NeedsBuff(key, unit)
+local function NeedsBuff(key, unit)
     local state = GetChoiceState(key)
     return IsListed(GetMissingUnits(key), unit) or IsListed(state and state.renewUnits, unit)
 end
@@ -442,7 +368,9 @@ function ClickActions.GetCustomItem(buff)
     return FirstOwnedItem(items, CustomItemMode(buff)) or AsSpellList(items)[1]
 end
 
-ClickActions.GetConsumableSpell = BR.ConsumableCategory.GetActiveSpell
+local GetConsumableSpell = BR.ConsumableCategory.GetActiveSpell
+local GetCoveredSlots = BR.ConsumableCategory.GetCoveredSlots
+local IsStackBlocked = BR.ConsumableCategory.IsStackBlocked
 
 -- Bag items in click order per consumable category, built from the bag scan in clickOrderSource.
 ---@type table<string, BagItem[]>
@@ -491,7 +419,7 @@ local function BuildClickOrder(buckets)
         end
         if #items > 0 then
             local rememberedSpell = GetRemembered(specId, category)
-            local activeSpell = ClickActions.GetConsumableSpell(category)
+            local activeSpell = GetConsumableSpell(category)
             -- The stat label spans the regular and fleeting forms of one consumable. An
             -- unlabeled category, such as runes, keeps its priority order: every rune
             -- grants the same effect, so no item is "the same" one to refresh.
@@ -560,12 +488,12 @@ local WEAPON_CLASS_SUBCLASSES = {
 
 -- Filtered weapon item list per hand slot. It is rebuilt when the click order makes a
 -- new list or the weapon in the hand changes.
----@type table<number, { source: BagItem[], subclass: number|false, list: BagItem[] }>
+---@type table<HandSlot, { source: BagItem[], subclass: number|false, list: BagItem[] }>
 local weaponFitCache = {}
 
 ---Drop the items that do not fit the weapon in the hand. The order of the sorted list stays.
 ---@param items BagItem[] Weapon category items in click order
----@param slot number INVSLOT_MAINHAND or INVSLOT_OFFHAND
+---@param slot HandSlot
 ---@return BagItem[]
 local function FilterForWeapon(items, slot)
     local subclass = GetWeaponSubclass(slot) or false
@@ -581,6 +509,38 @@ local function FilterForWeapon(items, slot)
         end
     end
     weaponFitCache[slot] = { source = items, subclass = subclass, list = list }
+    return list
+end
+
+-- Unblocked item list of a stacking buff, rebuilt when the click order changes or a compute runs.
+---@type table<string, { source: BagItem[], covered: table, list: BagItem[] }>
+local stackFitCache = {}
+
+---Drop the items that an active aura blocks. With every item blocked, the whole list stays, so
+---that a click on an expiring reminder still drinks.
+---@param buffKey string
+---@param stackSlots table<number, ConsumableStackSlot[]>
+---@param items BagItem[]
+---@return BagItem[]
+local function FilterStackBlocked(buffKey, stackSlots, items)
+    local covered = GetCoveredSlots(buffKey)
+    if not covered then
+        return items
+    end
+    local cached = stackFitCache[buffKey]
+    if cached and cached.source == items and cached.covered == covered then
+        return cached.list
+    end
+    local list = {}
+    for _, item in ipairs(items) do
+        if not IsStackBlocked(buffKey, stackSlots, item) then
+            list[#list + 1] = item
+        end
+    end
+    if #list == 0 then
+        list = items
+    end
+    stackFitCache[buffKey] = { source = items, covered = covered, list = list }
     return list
 end
 
@@ -600,9 +560,13 @@ function ClickActions.GetConsumableItems(buff)
         BuildClickOrder(buckets)
     end
     local items = clickOrder[category]
-    local slot = buff.checkWeaponEnchant and INVSLOT_MAINHAND or buff.checkWeaponEnchantOH and INVSLOT_OFFHAND or nil
+    local slot = buff.checkWeaponEnchant and HandSlot.MainHand or buff.checkWeaponEnchantOH and HandSlot.OffHand or nil
     if items and slot then
         items = FilterForWeapon(items, slot)
+    end
+    local stackSlots = buff.stackSlots
+    if items and stackSlots then
+        items = FilterStackBlocked(buff.key, stackSlots, items)
     end
     return items and #items > 0 and items or nil
 end
@@ -684,29 +648,216 @@ function ClickActions.KeepsClickWhenCastOff(category, def, hasChatRequest)
     return category == "custom" and def ~= nil and def.clickAction ~= nil
 end
 
----The rank that the level of the unit accepts, else the highest known rank.
----@param ranks number[] Highest rank first
----@param unit string
----@return number?
-function ClickActions.FitRank(ranks, unit)
-    local fit = BR.Ranks and BR.Ranks.Fit
-    local rank = fit and fit(ranks, Plain(UnitLevel(unit)) or -1)
-    if rank then
-        return rank
+-- The single-target ranks of each group-cast buff, highest first. The buff data is static.
+---@type table<string, number[]>
+local singleRanksByKey = {}
+local variantChoices = {}
+-- One reused table per buff, so a sync pass does not allocate.
+---@type table<string, SubChoiceSpell>
+local groupRankByKey = {}
+
+---@param def RaidBuff
+---@return number[]
+local function SingleRanks(def)
+    local ranks = singleRanksByKey[def.key]
+    if ranks then
+        return ranks
     end
-    for _, id in ipairs(ranks) do
-        if IsPlayerSpellKnown(id) then
-            return id
+    local isGroup = {}
+    for _, rank in ipairs(def.groupCast) do
+        isGroup[rank.spellID] = true
+    end
+    ranks = {}
+    local ids = def.spellID
+    if type(ids) ~= "table" then
+        ids = { ids }
+    end
+    ---@cast ids number[]
+    for _, id in ipairs(ids) do
+        if not isGroup[id] then
+            ranks[#ranks + 1] = id
         end
+    end
+    singleRanksByKey[def.key] = ranks
+    return ranks
+end
+
+-- A raid buff with a group version offers the variant that the main click does not
+-- cast, on a member who lacks the buff. A group version needs its reagent in the bags.
+---@type SubChoiceRow
+local GROUP_VARIANT_ROW = {
+    choiceUnit = function(def)
+        return ClickActions.GetCastUnit(def, "raid") or "player"
+    end,
+    pick = function(def)
+        local groupID, groupUnit = ClickActions.GetGroupCast(def)
+        if groupID then
+            return groupID, groupUnit or "player"
+        end
+        local spellID = ClickActions.GetCastableSpell(def)
+        return spellID, spellID and ClickActions.GetCastUnit(def, "raid")
+    end,
+    others = function(def, _, spellID)
+        wipe(variantChoices)
+        local isGroup = false
+        for _, rank in ipairs(def.groupCast) do
+            isGroup = isGroup or rank.spellID == spellID
+        end
+        if isGroup then
+            variantChoices[1] = SingleRanks(def)
+        else
+            local groupID = Reach.GroupRank(def.groupCast)
+            if groupID then
+                local choice = groupRankByKey[def.key]
+                if choice then
+                    choice.spellID = groupID
+                else
+                    choice = { spellID = groupID }
+                    groupRankByKey[def.key] = choice
+                end
+                variantChoices[1] = choice
+            end
+        end
+        return variantChoices
+    end,
+}
+
+---The choice row of a buff: its own row, or the group variant of a group-cast raid buff.
+---@param def BuffDef?
+---@return SubChoiceRow?
+function ClickActions.RowOf(def)
+    if not def then
+        return nil
+    end
+    if def.subChoices then
+        return def.subChoices
+    end
+    if def.groupCast and def.castOnMissing then
+        return GROUP_VARIANT_ROW
     end
     return nil
 end
 
----Only for a buff with groupCast.
----@param buff RaidBuff
----@return number?
-function ClickActions.GetGroupRank(buff)
-    return GroupRank(buff.groupCast)
+---The last pick that a read made while the buff was held.
+---@class PickRecord
+---@field held boolean The cursor is on the icon of the buff or on its row
+---@field spellID? number
+---@field unit? string
+---@field guid? string
+
+-- The pick record of each buff, by buff key.
+---@type table<string, PickRecord>
+local pickByKey = {}
+
+---Keep the pick of the buff while it stays valid, so that the click casts on the
+---person that the tooltip names. Pair every call with ReleasePick.
+---@param key string
+function ClickActions.HoldPick(key)
+    local record = pickByKey[key]
+    if record then
+        record.held = true
+    else
+        pickByKey[key] = { held = true }
+    end
+end
+
+---@param key string
+function ClickActions.ReleasePick(key)
+    local record = pickByKey[key]
+    if record then
+        record.held, record.spellID, record.unit = false, nil, nil
+    end
+end
+
+---Drop the pick after a click. A held buff picks again on the next read.
+---@param key string
+function ClickActions.ForgetPick(key)
+    local record = pickByKey[key]
+    if record then
+        record.unit = nil
+    end
+end
+
+---The remembered pick, while its unit is the same player and still lacks or
+---renews the buff, is in range and is not phased. Only a classChoices buff keeps
+---a pick, because its pick can change with range.
+---@param def RaidBuff|UtilityBuff
+---@return number? spellID
+---@return string? unit
+local function RememberedPick(def)
+    local record = pickByKey[def.key]
+    local unit = record and record.unit
+    local guid = record and record.guid
+    if not def.classChoices or not unit or not guid or Plain(UnitGUID(unit)) ~= guid then
+        return nil
+    end
+    if not NeedsBuff(def.key, unit) then
+        return nil
+    end
+    if unit ~= "player" and (CastRange(unit) ~= true or Plain(UnitPhaseReason(unit)) ~= nil) then
+        return nil
+    end
+    return record.spellID, unit
+end
+
+---The cast of the main icon: the remembered pick, else a new pick. A held buff records the new pick.
+---@param def RaidBuff|UtilityBuff A buff with a choice row
+---@return number? spellID
+---@return string? unit
+function ClickActions.CurrentPick(def)
+    local spellID, unit = RememberedPick(def)
+    if spellID then
+        return spellID, unit
+    end
+    spellID, unit = ClickActions.RowOf(def).pick(def)
+    local record = pickByKey[def.key]
+    if record and record.held then
+        local guid = unit and Plain(UnitGUID(unit))
+        if spellID ~= record.spellID or unit ~= record.unit or guid ~= record.guid then
+            record.spellID, record.unit, record.guid = spellID, unit, guid
+            BR.CallbackRegistry:TriggerEvent("ClickPickChanged", def.key)
+        end
+    end
+    return spellID, unit
+end
+
+---The target of the choice buttons of a buff.
+---@param def RaidBuff|UtilityBuff A buff with a choice row
+---@return string? unit
+function ClickActions.ChoiceUnit(def)
+    local row = ClickActions.RowOf(def)
+    if row and row.choiceUnit then
+        return row.choiceUnit(def)
+    end
+    local _, unit = ClickActions.CurrentPick(def)
+    return unit
+end
+
+---The cast of a click on a castOnMissing buff, read at click time. The stored action
+---of a classChoices buff holds any known spell: the member that the click picks names
+---the spell.
+---@param pickDef RaidBuff
+---@param spellID number? The spell of the stored action
+---@return number? spellID nil casts nothing
+---@return string? unit
+---@return boolean? blocked No member who needs the buff is in range
+---@return number? group The raid subgroup that a group rank reaches
+function ClickActions.PickDefCast(pickDef, spellID)
+    if pickDef.subChoices then
+        return ClickActions.CurrentPick(pickDef)
+    end
+    local groupSpellID, groupUnit, group = ClickActions.GetGroupCast(pickDef)
+    if groupSpellID then
+        return groupSpellID, groupUnit, nil, group
+    end
+    if pickDef.classChoices then
+        return ClickActions.GetChoiceCast(pickDef)
+    end
+    local unit, blocked = ClickActions.GetCastUnit(pickDef, "raid")
+    if blocked then
+        return nil, nil, true
+    end
+    return spellID, unit
 end
 
 local FEL_DOMINATION_ID = BR.BuffData.petSpells.felDomination
@@ -716,6 +867,19 @@ ClickActions.FEL_DOMINATION_ID = FEL_DOMINATION_ID
 ---@return boolean?
 function ClickActions.UsesFelDomination()
     return (BR.profile.defaults or {}).useFelDomination and IsSpellKnown(FEL_DOMINATION_ID)
+end
+
+---Macro lines that run before and after a click uses the item of a buff.
+---@param key string Buff key
+---@return string? before
+---@return string? after
+function ClickActions.GetItemMacroLines(key)
+    if key ~= "food" then
+        return nil, nil
+    end
+    local defaults = BR.profile.defaults
+    local before, after = defaults.foodMacroBefore, defaults.foodMacroAfter
+    return before ~= "" and before or nil, after ~= "" and after or nil
 end
 
 BR.ClickActions = ClickActions

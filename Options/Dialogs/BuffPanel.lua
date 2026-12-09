@@ -5,23 +5,20 @@ local BR = ns
 -- ============================================================================
 -- PER-BUFF SETTINGS: DRAWER + EDITOR
 -- ============================================================================
--- An All Buffs row link opens one of two surfaces. The drawer is a popover
--- beside the row with the small settings of the buff. The editor is a focused
--- panel for a special section that is a full
--- editor. Neither surface holds Enable, because the row checkbox owns it.
--- The module builds the chrome one time and the body per open. Teardown must
--- unregister every holder that the body created. Click-away or ESC dismisses
--- the drawer.
+-- An All Buffs row link opens one of two surfaces. The drawer is a popover beside
+-- the row with the small settings of the buff. The editor is a focused panel for a
+-- special section that is a full editor. Neither surface holds Enable, because the
+-- row checkbox owns it. The module builds the chrome one time and the body per open.
+-- Teardown must unregister every holder that the body created.
 
 local L = BR.L
 local Components = BR.Components
 local CreateButton = BR.CreateButton
+local Classes = BR.Classes
 local Sounds = BR.Sounds
 
 local COMPONENT_GAP = BR.Options.Constants.COMPONENT_GAP
 
-local tinsert = table.insert
-local wipe = wipe
 local Theme = BR.Theme
 local CELL_EDGE = Theme.cell.edge
 local CELL_EDGE_SELECTED = Theme.cell.selected
@@ -178,7 +175,7 @@ local GRID_INFO_ICON = 14
 
 -- Class-colored header above controls that apply to one class only.
 local function AddClassHeader(layout, classToken)
-    local color = C_ClassColor.GetClassColor(classToken)
+    local color = Classes.Color(classToken)
     local r, g, b = 1, 1, 1
     if color then
         r, g, b = color:GetRGB()
@@ -188,14 +185,22 @@ local function AddClassHeader(layout, classToken)
     head:SetSize(bodyW, 14)
     local name = head:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     name:SetPoint("LEFT")
-    name:SetText(LOCALIZED_CLASS_NAMES_MALE[classToken] or classToken)
+    name:SetText(Classes.Name(classToken))
     name:SetTextColor(r, g, b)
     local rule = head:CreateTexture(nil, "ARTWORK")
     rule:SetHeight(1)
     rule:SetPoint("LEFT", name, "RIGHT", 6, 0)
     rule:SetPoint("RIGHT", head, "RIGHT")
-    rule:SetColorTexture(r, g, b, 0.25)
+    BR.SetThemeColorTexture(rule, { r, g, b, 0.25 })
     layout:Add(head, 14, COMPONENT_GAP)
+end
+
+local function AddDrawerHint(layout, text)
+    local hint = body:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    hint:SetWidth(bodyW)
+    hint:SetJustifyH("LEFT")
+    hint:SetText(text)
+    layout:AddText(hint, math.max(12, math.ceil(hint:GetStringHeight())), GRID_GAP + 2)
 end
 
 ---@class ContentGridChoice
@@ -215,11 +220,7 @@ end
 local function AddContentGrid(layout, setting, hintText, choices, pick, rows)
     rows = rows or GRID_ROWS
     local IsContentChoiceAllowed = BR.Visibility.IsContentChoiceAllowed
-    local hint = body:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    hint:SetWidth(bodyW)
-    hint:SetJustifyH("LEFT")
-    hint:SetText(hintText)
-    layout:AddText(hint, math.max(12, math.ceil(hint:GetStringHeight())), GRID_GAP + 2)
+    AddDrawerHint(layout, hintText)
 
     local rowLabels = {}
     for i, row in ipairs(rows) do
@@ -283,7 +284,7 @@ local function AddContentGrid(layout, setting, hintText, choices, pick, rows)
             cell:SetSize(GRID_CELL, GRID_CELL)
             local line, column = math.floor((c - 1) / perLine), (c - 1) % perLine
             cell:SetPoint("TOPLEFT", labelW + GRID_GAP + column * step, y - line * step)
-            cell:SetBackdrop({ edgeFile = "Interface\\Buttons\\WHITE8x8", edgeSize = 1 })
+            BR.SetThemeBackdrop(cell, { edgeFile = "Interface\\Buttons\\WHITE8x8", edgeSize = 1 })
             cell.icon = BR.CreateBuffIcon(cell, GRID_CELL - 2, choice.icon)
             cell.icon:SetPoint("CENTER")
             cell.check = cell:CreateTexture(nil, "OVERLAY")
@@ -356,9 +357,15 @@ local function AddWarlockDemonGrid(layout)
     layout:Add(felguard, 16, COMPONENT_GAP)
 end
 
--- Render a buff's inline editor at the layout cursor, then advance the layout
--- past it. The builder parents its frames to `body` and registers its holders
--- for teardown.
+---The panel rebuilds its body and the editor on every open, so an editor keeps no widget state between builds.
+---@class InlineEditorOpts
+---@field x number
+---@field y number
+---@field width number
+---@field registerHolder fun(holder: table) The panel unregisters each holder on teardown
+
+-- Renders a buff's inline editor at the layout cursor, then advances the layout past it.
+---@param builder fun(parent: table, opts: InlineEditorOpts): number
 local function AddInlineEditor(layout, builder)
     local height = builder(body, {
         x = 0,
@@ -378,10 +385,8 @@ end
 -- True when no poison column has an enabled entry, so no reminder can
 -- fire. GetSpecialState colors the All Buffs row link orange for it.
 local function PoisonNeedsSetup()
-    local prefs = BR.profile.roguePoisonPreferences
     for _, column in ipairs(BR.BuffData.poisonColumns) do
-        local list = prefs and prefs[column.key]
-        for _, entry in ipairs(list or {}) do
+        for _, entry in ipairs(BR.PoisonPreferences.List(column.key)) do
             if entry.enabled and entry.spellID then
                 return false
             end
@@ -496,8 +501,6 @@ local function WriteChoiceRows(grid, orderFor)
         map[rowKey] = slots
     end
     BR.Config.Set("defaults." .. grid.setting, map)
-    -- A chat request macro can name a choice of the class list. Only a rebuild rewrites the macro.
-    BR.SecureButtons.UpdateActionButtons("raid")
 end
 
 ---Write one row list and keep the others.
@@ -618,6 +621,14 @@ local function PaintLearned(icon, slash, learned)
     slash:SetShown(not learned)
 end
 
+---@class ChoiceFlyoutItem : MenuItem
+---@field icon? Texture
+---@field slash? table
+---@field note FontString
+---@field choice? StanceChoice nil for the Clear row
+---@field textLeft number
+---@field isCurrent boolean
+
 ---The picker under a slot: every choice, a separator, then Clear. Escape or a click
 ---outside closes it. The flyout is a child of the body, so a teardown removes it.
 ---@param grid ChoiceOrderGrid
@@ -636,16 +647,9 @@ local function CreateChoiceFlyout(grid, isLearned, inMainNote)
     local inBackupNote = L["BuffPanel.Blessing.InBackup"]
     local items = {}
     local function AddItem(choice)
-        local item = CreateFrame("Button", nil, flyout)
+        local item = BR.CreateMenuItem(flyout) --[[@as ChoiceFlyoutItem]]
         item:SetHeight(FLYOUT_ITEM_H)
-        item.bg = item:CreateTexture(nil, "BACKGROUND")
-        item.bg:SetAllPoints()
-        item.bar = item:CreateTexture(nil, "BORDER")
-        item.bar:SetPoint("TOPLEFT")
-        item.bar:SetPoint("BOTTOMLEFT")
-        item.bar:SetWidth(2)
-        BR.SetThemeColorTexture(item.bar, itemColors.bar)
-        item.bar:Hide()
+        item.check:Hide()
         local textLeft = 6
         if choice then
             local iconHolder = CreateFrame("Frame", nil, item)
@@ -656,10 +660,8 @@ local function CreateChoiceFlyout(grid, isLearned, inMainNote)
             item.slash = AddNotLearnedSlash(iconHolder)
             textLeft = 28
         end
-        item.label = item:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        item.label:ClearAllPoints()
         item.label:SetPoint("LEFT", textLeft, 0)
-        item.label:SetJustifyH("LEFT")
-        item.label:SetWordWrap(false)
         item.label:SetText(
             choice and (BR.GetSpellName(choice.spellIDs[#choice.spellIDs]) or choice.key)
                 or L["BuffPanel.Blessing.Clear"]
@@ -669,16 +671,7 @@ local function CreateChoiceFlyout(grid, isLearned, inMainNote)
         item.note:SetJustifyH("RIGHT")
         item.choice = choice
         item.textLeft = textLeft
-        item:SetScript("OnEnter", function(self)
-            BR.PaintGradient(self.bg, "HORIZONTAL", itemColors.hoverLeft, itemColors.hoverRight)
-            self.bar:Show()
-            BR.SetThemeTextColor(self.label, itemColors.textHover)
-        end)
-        item:SetScript("OnLeave", function(self)
-            self.bg:SetColorTexture(0, 0, 0, 0)
-            self.bar:Hide()
-            BR.SetThemeTextColor(self.label, self.isCurrent and Theme.cell.check or itemColors.text)
-        end)
+        item.isCurrent = false
         item:SetScript("OnClick", function(self)
             local order = RowChoiceOrder(grid, flyout.rowKey)
             SetChoiceSlot(order, flyout.slot, self.choice and self.choice.key)
@@ -696,24 +689,14 @@ local function CreateChoiceFlyout(grid, isLearned, inMainNote)
     BR.SetThemeColorTexture(separator, Theme.cell.separator)
     local clearItem = AddItem(nil)
 
-    local wasMouseDown = false
-    flyout:SetScript("OnUpdate", function(self)
-        local isMouseDown = IsMouseButtonDown("LeftButton") or IsMouseButtonDown("RightButton")
-        if isMouseDown and not wasMouseDown and not self:IsMouseOver() then
-            if not (self.anchor and self.anchor:IsMouseOver()) then
-                self:Close()
-            end
-        end
-        wasMouseDown = isMouseDown
+    BR.CloseOnOutsideClick(flyout, function()
+        local anchor = flyout.anchor
+        return flyout:IsMouseOver() or (anchor ~= nil and anchor:IsMouseOver())
+    end, function()
+        flyout:Close()
     end)
-    flyout:EnableKeyboard(true)
-    flyout:SetScript("OnKeyDown", function(self, keyPressed)
-        if keyPressed == "ESCAPE" then
-            self:SetPropagateKeyboardInput(false)
-            self:Close()
-        else
-            self:SetPropagateKeyboardInput(true)
-        end
+    BR.CloseOnEscape(flyout, function()
+        flyout:Close()
     end)
 
     function flyout:Close()
@@ -739,10 +722,9 @@ local function CreateChoiceFlyout(grid, isLearned, inMainNote)
                 end
                 note = note or (not learned and L["BuffPanel.Blessing.NotLearnedShort"]) or nil
             end
-            BR.SetThemeTextColor(item.label, item.isCurrent and Theme.cell.check or itemColors.text)
+            item.idleColor = item.isCurrent and Theme.cell.check or itemColors.text
+            item:PaintIdle()
             item.note:SetText(note or "")
-            item.bg:SetColorTexture(0, 0, 0, 0)
-            item.bar:Hide()
             local noteW = note and item.note:GetStringWidth() + 12 or 0
             width = math.max(width, item.textLeft + item.label:GetStringWidth() + noteW + 10)
         end
@@ -770,7 +752,6 @@ local function CreateChoiceFlyout(grid, isLearned, inMainNote)
         self:ClearAllPoints()
         self:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", 0, -4)
         self:SetFrameLevel(anchor:GetFrameLevel() + 50)
-        wasMouseDown = IsMouseButtonDown("LeftButton")
         BR.HideTooltip()
         self:Show()
     end
@@ -799,11 +780,7 @@ end
 ---@param spec ChoiceOrderSpec
 local function AddChoiceOrderGrid(layout, grid, spec)
     local ownerClass = spec.ownerClass
-    local hint = body:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    hint:SetWidth(bodyW)
-    hint:SetJustifyH("LEFT")
-    hint:SetText(spec.hint)
-    layout:AddText(hint, math.max(12, math.ceil(hint:GetStringHeight())), GRID_GAP + 2)
+    AddDrawerHint(layout, spec.hint)
 
     -- The spellbook of another class tells nothing, so there every choice reads as learned.
     local _, playerClass = UnitClass("player")
@@ -957,7 +934,7 @@ local function AddChoiceOrderGrid(layout, grid, spec)
             local colX = s == 1 and mainX + (CHOICE_MAIN_W - size) / 2
                 or backupX + (s - 2) * CHOICE_BACKUP_W + (CHOICE_BACKUP_W - size) / 2
             slot:SetPoint("LEFT", colX, 0)
-            slot:SetBackdrop({ bgFile = WHITE8, edgeFile = WHITE8, edgeSize = 1 })
+            BR.SetThemeBackdrop(slot, { bgFile = WHITE8, edgeFile = WHITE8, edgeSize = 1 })
             slot:SetBackdropColor(unpack(Theme.cell.well))
             slot.icon = BR.CreateBuffIcon(slot, size - 2)
             slot.icon:SetPoint("CENTER")
@@ -1107,6 +1084,7 @@ end
 -- `build(layout)` appends this buff's extra controls to the panel body. A
 -- section too big for the drawer names an `editor` module instead: the drawer
 -- shows a door to the focused editor, which renders that module inline.
+-- `drawer(layout)` adds controls above that door.
 local SPECIAL_SECTIONS = {
     healthstone = {
         build = function(layout)
@@ -1210,6 +1188,32 @@ local SPECIAL_SECTIONS = {
                     BR.Config.Set("defaults.campLightFire", checked)
                 end,
             })
+        end,
+    },
+
+    sleepingBag = {
+        build = function(layout)
+            local minutesHolder = Components.Slider(body, {
+                label = L["BuffPanel.SleepingBagMinutes"],
+                labelWidth = 110,
+                sliderWidth = 90,
+                min = 0,
+                max = 10,
+                step = 1,
+                formatValue = function(val)
+                    return val == 0 and L["BuffPanel.SleepingBagMinutes.Inherited"] or (val .. " " .. L["Options.Min"])
+                end,
+                get = function()
+                    local seconds = BR.Config.Get("defaults.sleepingBagSeconds")
+                    return seconds and math.floor(seconds / 60) or 0
+                end,
+                tooltip = { title = L["BuffPanel.SleepingBagMinutes"], desc = L["BuffPanel.SleepingBagMinutes.Desc"] },
+                onChange = function(val)
+                    BR.Config.Set("defaults.sleepingBagSeconds", val > 0 and val * 60 or nil)
+                end,
+            })
+            tinsert(bodyHolders, minutesHolder)
+            layout:Add(minutesHolder, nil, COMPONENT_GAP)
         end,
     },
 
@@ -1478,7 +1482,8 @@ local SPECIAL_SECTIONS = {
     },
 
     food = {
-        build = AddPlaceAtPlayerCheckbox,
+        drawer = AddPlaceAtPlayerCheckbox,
+        editor = "FoodMacro",
     },
 
     flask = {
@@ -1815,10 +1820,8 @@ for _, buff in ipairs(BR.BuffData.buffTables.raid) do
                 end
                 AddChoiceOrderGrid(layout, grid, {
                     ownerClass = buff.class,
-                    rowLabel = function(class)
-                        return LOCALIZED_CLASS_NAMES_MALE[class] or class
-                    end,
-                    rowColor = C_ClassColor.GetClassColor,
+                    rowLabel = Classes.Name,
+                    rowColor = Classes.Color,
                     selfOnly = IsSelfOnly,
                     hint = L["BuffPanel.PaladinBlessing.Hint"],
                     mainHeader = L["BuffPanel.Blessing.Give"],
@@ -1878,6 +1881,34 @@ for _, buff in ipairs(BR.BuffData.buffTables.presence) do
     end
 end
 
+-- The row of a consumable buff opens the item list of its category.
+local ConsumableItems = BR.Options.Dialogs.ConsumableItems
+local itemListRows = {}
+for _, buff in ipairs(BR.BuffData.buffTables.consumable) do
+    local category = buff.consumableCategory
+    local rowKey = buff.groupId or buff.key
+    if category and not itemListRows[rowKey] then
+        itemListRows[rowKey] = true
+        local section = SPECIAL_SECTIONS[rowKey] or {}
+        local baseBuild = section.build
+        section.build = function(layout, relayout, info)
+            if baseBuild then
+                baseBuild(layout, relayout)
+            end
+            local ignored = ConsumableItems.CountIgnored(category)
+            local label = ignored > 0 and L["BuffPanel.TrackedItems.Ignored"]:format(ignored)
+                or L["BuffPanel.TrackedItems"]
+            local button = CreateButton(body, label, function()
+                drawer:Hide()
+                ConsumableItems.Show(category, info.displayName or info.key, info.icons and info.icons[1])
+            end)
+            button:SetSize(bodyW, 24)
+            layout:Add(button, 24, COMPONENT_GAP)
+        end
+        SPECIAL_SECTIONS[rowKey] = section
+    end
+end
+
 -- The low-stock warning counts charges, so a healthstone without charges has no section.
 for _, buff in ipairs(BR.BuffData.buffTables.consumable) do
     if buff.key == "healthstone" and not buff.itemMaxCharges then
@@ -1899,12 +1930,13 @@ end
 ---@param section table
 ---@param layout table
 ---@param relayout? fun() Fits the surface after an :AddDynamic block changes height
-local function BuildSpecial(section, layout, relayout)
+---@param info? table The drawer info of the buff
+local function BuildSpecial(section, layout, relayout, info)
     local module = EditorModule(section)
     if module then
         AddInlineEditor(layout, module.BuildInline)
     elseif section.build then
-        section.build(layout, relayout)
+        section.build(layout, relayout, info)
     end
 end
 
@@ -2103,7 +2135,7 @@ local function OpenEditor(info)
     local h = math.abs(layout:GetY())
     editorBody:SetHeight(h)
     editor:SetHeight(EDITOR_BODY_TOP + h + 16)
-    BR.ApplyDialogScale(editor)
+    BR.ApplyPanelScale(editor)
     editor:Show()
     Components.RefreshAll()
 end
@@ -2150,8 +2182,7 @@ local function EnsureDrawer()
     drawer:SetFrameLevel(230)
     drawer:SetClampedToScreen(true)
     drawer:EnableMouse(true)
-    -- The drawer constants are written in screen pixels, not in panel units.
-    BR.RegisterScaledDialog(drawer, 1)
+    BR.RegisterScaledFrame(drawer, "compact")
 
     for i = 1, 4 do
         local outset = 5 - i
@@ -2181,17 +2212,7 @@ local function EnsureDrawer()
     headSep:SetPoint("TOPRIGHT", -10, -30)
     BR.AddGroove(headSep, Theme.groove.drawer)
 
-    -- Modeless ESC-to-dismiss. Other keys propagate, so the drawer does not
-    -- block keyboard input.
-    drawer:EnableKeyboard(true)
-    drawer:SetScript("OnKeyDown", function(self, keyPressed)
-        if keyPressed == "ESCAPE" then
-            self:SetPropagateKeyboardInput(false)
-            self:Hide()
-        else
-            self:SetPropagateKeyboardInput(true)
-        end
-    end)
+    BR.CloseOnEscape(drawer)
 
     drawer:HookScript("OnHide", function(self)
         self:SetScript("OnUpdate", nil)
@@ -2244,7 +2265,7 @@ local function OpenDrawer(title, icon, anchor, fill, width)
         drawer:SetHeight(DRAWER_BODY_TOP + h + 12)
         -- The height decides the scale clamp, and a reopen on an already-shown
         -- drawer skips OnShow.
-        BR.ApplyDialogScale(drawer)
+        BR.ApplyPanelScale(drawer)
     end
     fill(layout, drawerBody, bodyW, function()
         layout:Reflow()
@@ -2292,6 +2313,9 @@ local function Show(info, anchor)
         local special = SPECIAL_SECTIONS[key]
         if special then
             local module = EditorModule(special)
+            if special.drawer then
+                special.drawer(layout)
+            end
             if module then
                 local editBtn = CreateButton(
                     drawerBody,
@@ -2304,12 +2328,12 @@ local function Show(info, anchor)
                 editBtn:SetSize(bodyW, 24)
                 layout:Add(editBtn, 24, COMPONENT_GAP)
             else
-                BuildSpecial(special, layout, relayout)
+                BuildSpecial(special, layout, relayout, info)
             end
             layout:Space(4)
             local sep = drawerBody:CreateTexture(nil, "ARTWORK")
             sep:SetSize(bodyW, 1)
-            sep:SetColorTexture(0.4, 0.32, 0.05, 0.6)
+            BR.SetThemeColorTexture(sep, Theme.sectionSeparator)
             layout:Add(sep, 0, 8)
         end
 
@@ -2358,5 +2382,3 @@ BR.Options.Dialogs.BuffPanel = {
         EditorDialog:Close()
     end,
 }
-
-BR.Options.WhatsNew.Register({ cohort = "6.8.2", pageId = "allBuffs", key = "food" })

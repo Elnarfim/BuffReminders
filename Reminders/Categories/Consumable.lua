@@ -10,13 +10,19 @@ local ExpiryWanted = Reminders.CategoryAPI.ExpiryWanted
 local VisibleForEveryBuff = Reminders.CategoryAPI.VisibleForEveryBuff
 local GameContext = BR.GameContext
 local AsSpellList = GameContext.Spells.AsList
-local HasItemByMode = GameContext.Items.Has
 local GetItemCountCached = GameContext.Items.Count
 local GetTempWeaponEnchant = GameContext.Weapons.GetTempEnchant
 local HasCasterForBuff = GameContext.Roster.HasCasterForBuff
 local GetPlayerSpecId = GameContext.GetPlayerSpecId
 local EatingCountdown = GameContext.Eating.Countdown
+local ConsumableMemory = BR.ConsumableMemory
+local GetRememberedConsumable = ConsumableMemory.GetRemembered
+local RememberConsumable = ConsumableMemory.Remember
+local IsCountTracked = ConsumableMemory.IsCountTracked
+local IsUnrememberedSpell = ConsumableMemory.IsUnrememberedSpell
+local GetBagItems = ConsumableMemory.GetBagItems
 local IsCategoryVisibleForContent = BR.Visibility.IsCategoryVisibleForContent
+local HandSlot = BR.HandSlot
 local IsFreeConsumableVisible = BR.Visibility.IsFreeConsumableVisible
 local Auras = BR.Auras
 local UnitHasBuff = Auras.Has
@@ -24,8 +30,6 @@ local PlayerAuraByIcon = Auras.PlayerAuraByIcon
 local LeadOf = Auras.Lead.Of
 local AuraField = BR.Secret.AuraField
 local GetTime = GetTime
-local INVSLOT_MAINHAND = INVSLOT_MAINHAND
-local INVSLOT_OFFHAND = INVSLOT_OFFHAND
 local ipairs = ipairs
 local pairs = pairs
 local type = type
@@ -37,10 +41,10 @@ local function IsFreeConsumable(buff)
     if buff.freeConsumable then
         return true
     end
-    local items = buff.consumableCategory and BR.ConsumableData.items[buff.consumableCategory]
-    if items then
-        for itemID, entry in pairs(items) do
-            if type(entry) == "table" and entry.permanent and HasItemByMode(itemID) then
+    local entries = buff.consumableCategory and GetBagItems()[buff.consumableCategory]
+    if entries then
+        for _, item in pairs(entries) do
+            if item.permanent then
                 return true
             end
         end
@@ -61,6 +65,61 @@ local function SetActiveConsumableSpell(category, spellID)
     BR.CallbackRegistry:TriggerEvent("ActiveConsumableChanged", category, spellID)
 end
 
+-- Stack slots that the active auras take, per buff key.
+---@type table<string, table<ConsumableStackSlot, true>>
+local coveredSlots = {}
+
+---@param buff ConsumableBuff
+---@param stackSlots table<number, ConsumableStackSlot[]>
+local function UpdateCoveredSlots(buff, stackSlots)
+    local covered = {}
+    for spellID, slots in pairs(stackSlots) do
+        if UnitHasBuff("player", spellID) then
+            for _, slot in ipairs(slots) do
+                covered[slot] = true
+            end
+        end
+    end
+    coveredSlots[buff.key] = covered
+end
+
+---True when an active aura takes a slot of the item. An item with no slots is never blocked.
+---@param buffKey string
+---@param stackSlots table<number, ConsumableStackSlot[]>
+---@param item BagItem
+---@return boolean
+local function IsStackBlocked(buffKey, stackSlots, item)
+    local covered = coveredSlots[buffKey]
+    local slots = covered and item.useSpellID and stackSlots[item.useSpellID]
+    if slots then
+        for _, slot in ipairs(slots) do
+            if covered[slot] then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+---@param buff ConsumableBuff
+---@param stackSlots table<number, ConsumableStackSlot[]>
+---@return boolean hasAny The bags hold an item of the category
+---@return boolean hasUnblocked The bags hold an item that IsStackBlocked passes
+local function StackableItems(buff, stackSlots)
+    local entries = GetBagItems()[buff.consumableCategory]
+    if not entries then
+        return false, false
+    end
+    local hasAny = false
+    for _, item in pairs(entries) do
+        hasAny = true
+        if not IsStackBlocked(buff.key, stackSlots, item) then
+            return true, true
+        end
+    end
+    return hasAny, false
+end
+
 ---Check if player is missing a consumable buff, weapon enchant, or inventory item (returns true if missing)
 ---@param buff ConsumableBuff
 ---@return boolean shouldShow
@@ -74,23 +133,39 @@ local function ShouldShowConsumableBuff(buff)
     end
     if buff.spellID then
         local category = buff.consumableCategory
+        local stackSlots = buff.stackSlots
+        if stackSlots then
+            UpdateCoveredSlots(buff, stackSlots)
+        end
         for _, id in ipairs(AsSpellList(buff.spellID)) do
             local hasBuff, remaining, _, duration = UnitHasBuff("player", id)
             if hasBuff then
-                local CM = BR.ConsumableMemory
                 -- A count-tracked category remembers the item use spell, which can
                 -- differ from the aura (a food applies Well Fed).
-                if CM and category and not CM.IsCountTracked(category) and not CM.IsUnrememberedSpell(id) then
-                    CM.Remember(GetPlayerSpecId(), category, id, true)
+                if category and not IsCountTracked(category) and not IsUnrememberedSpell(id) then
+                    RememberConsumable(GetPlayerSpecId(), category, id, true)
                 end
                 if category then
                     SetActiveConsumableSpell(category, id)
+                end
+                if stackSlots then
+                    local _, hasUnblocked = StackableItems(buff, stackSlots)
+                    if hasUnblocked then
+                        return true
+                    end
                 end
                 return false, remaining, id, nil, duration
             end
         end
         if category then
             SetActiveConsumableSpell(category, nil)
+        end
+        -- A drink that the game refuses would leave the reminder up for good.
+        if stackSlots then
+            local hasAny, hasUnblocked = StackableItems(buff, stackSlots)
+            if hasAny and not hasUnblocked then
+                return false
+            end
         end
     end
 
@@ -108,14 +183,14 @@ local function ShouldShowConsumableBuff(buff)
     end
 
     if buff.checkWeaponEnchant then
-        local tempID, remaining = GetTempWeaponEnchant(INVSLOT_MAINHAND)
+        local tempID, remaining = GetTempWeaponEnchant(HandSlot.MainHand)
         if tempID then
             return false, remaining
         end
     end
 
     if buff.checkWeaponEnchantOH then
-        local tempID, remaining = GetTempWeaponEnchant(INVSLOT_OFFHAND)
+        local tempID, remaining = GetTempWeaponEnchant(HandSlot.OffHand)
         if tempID then
             return false, remaining
         end
@@ -216,8 +291,13 @@ local handler = {
             out.state, out.remaining = "present", remainingTime
             if ExpiryWanted(buff) then
                 out.lead = LeadOf(auraDuration or buff.enchantDuration, ctx.threshold, ctx.floor, ctx.share)
-                if activeSpellID and type(buff.spellID) == "table" then
-                    out.icon = BR.Icons.GetBuffTexture(activeSpellID)
+                local iconSpellID = type(buff.spellID) == "table" and activeSpellID or nil
+                -- A temporary enchant names no item, so the icon shows the last item used.
+                if not iconSpellID and (buff.checkWeaponEnchant or buff.checkWeaponEnchantOH) then
+                    iconSpellID = GetRememberedConsumable(GetPlayerSpecId(), buff.consumableCategory)
+                end
+                if iconSpellID then
+                    out.icon = BR.Icons.GetBuffTexture(iconSpellID)
                 end
             end
         end
@@ -232,5 +312,12 @@ BR.ConsumableCategory = {
     ---@return number? spellID
     GetActiveSpell = function(category)
         return activeConsumableSpells[category]
+    end,
+    IsStackBlocked = IsStackBlocked,
+    ---The covered slot set of the last compute. A new table means a new compute.
+    ---@param buffKey string
+    ---@return table<ConsumableStackSlot, true>?
+    GetCoveredSlots = function(buffKey)
+        return coveredSlots[buffKey]
     end,
 }

@@ -10,8 +10,7 @@ local BR = ns
 -- click action can carry a macro that runs on the importing player's character.
 --
 -- The game never destroys a frame, so the module builds the shell and both
--- bodies one time. A panel rebuilt per open accumulates for the session. The two
--- bodies share the shell, and only one of them shows at a time.
+-- bodies one time. A panel rebuilt per open accumulates for the session.
 --
 -- The dialog opens over the custom buff editor, so its frame level sits above
 -- the shared dialog level.
@@ -60,7 +59,7 @@ local function EnsureShell()
     BR.ApplyTitleColor(shellTitle)
     shellTitle:SetPoint("TOP", 0, -12)
 
-    BR.Options.Helpers.AddCloseButton(shell)
+    BR.AddCloseButton(shell)
 
     shell:SetScript("OnHide", function()
         -- A focused edit box on a hidden frame keeps swallowing keystrokes.
@@ -134,7 +133,7 @@ end
 local function CreatePreview(parent)
     local box = CreateFrame("Frame", nil, parent, "BackdropTemplate")
     box:SetSize(CONTENT_W, BOX_PAD * 2 + PREVIEW_ICON)
-    box:SetBackdrop({
+    BR.SetThemeBackdrop(box, {
         bgFile = "Interface\\Buttons\\WHITE8x8",
         edgeFile = "Interface\\Buttons\\WHITE8x8",
         edgeSize = 1,
@@ -236,7 +235,7 @@ local function ShowExport(key)
     ui.textArea:SetText(exportString or (L["CustomBuff.Error"] .. " " .. (err or "")))
 
     shell:SetHeight(ui.height)
-    BR.ApplyDialogScale(shell)
+    BR.ApplyPanelScale(shell)
     shell:Show()
 
     -- An edit box in a hidden frame takes no focus, so this must follow Show.
@@ -300,7 +299,7 @@ local function EnsureImportUI()
             slotHeight = math.ceil(errorText:GetStringHeight()) + BOX_PAD
         end
         shell:SetHeight(baseHeight + slotHeight)
-        BR.ApplyDialogScale(shell)
+        BR.ApplyPanelScale(shell)
     end
 
     local importBtn = CreateButton(body, L["CustomBuff.Share.Import"], function()

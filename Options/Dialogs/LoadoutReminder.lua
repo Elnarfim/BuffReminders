@@ -18,8 +18,6 @@ local SECTION_GAP = BR.Options.Constants.SECTION_GAP
 
 local BORDER_R, BORDER_G, BORDER_B = unpack(BR.Colors.Border)
 
-local wipe = wipe
-
 local DIALOG_WIDTH = 396
 local CONTENT_LEFT = 18
 local CONTENT_W = DIALOG_WIDTH - CONTENT_LEFT * 2
@@ -79,7 +77,7 @@ end
 local function LayoutSeparator(layout, parent)
     local sep = parent:CreateTexture(nil, "ARTWORK")
     sep:SetHeight(1)
-    sep:SetColorTexture(BORDER_R, BORDER_G, BORDER_B, 0.6)
+    BR.SetThemeColorTexture(sep, { BORDER_R, BORDER_G, BORDER_B, 0.6 })
     layout:Add(sep, 1, COMPONENT_GAP)
     sep:SetWidth(CONTENT_W)
 end
@@ -438,7 +436,7 @@ local function Show(existingKey, refreshPanelCallback)
 
     RecomputeHeight = function()
         dialog:SetHeight(-dynTopY + (dynFrame.consumedHeight or 0) + SECTION_GAP + READY_H + BUTTON_BAR)
-        BR.ApplyDialogScale(dialog)
+        BR.ApplyPanelScale(dialog)
     end
 
     RenderDynamic()

@@ -5,9 +5,6 @@ local BR = ns
 -- ============================================================================
 -- CUSTOM BUFF DIALOG
 -- ============================================================================
--- One dialog for creating and editing. Creating is the empty state: no Delete
--- button, and Save stays disabled until one spell ID resolves.
---
 -- The shell never changes size. A pinned header and footer sandwich a scrolling
 -- body, so no control can reach the footer and no spell row can grow the window.
 --
@@ -25,8 +22,7 @@ local ValidateSpellID = BR.Helpers.ValidateSpellID
 local ValidateItemID = BR.Helpers.ValidateItemID
 local GenerateCustomBuffKey = BR.Helpers.GenerateCustomBuffKey
 
-local tinsert = table.insert
-local ceil, floor, max = math.ceil, math.floor, math.max
+local ceil = math.ceil
 
 -- The request only warms the item cache. On failure, the row keeps its "not found" text.
 local function RequestItemData(itemID)
@@ -68,6 +64,7 @@ local ICON_GAP = 8
 local NAME_GAP = ICON_GAP + ICON_SIZE + 6
 local REMOVE_W = 20
 local ROW_H = 26
+local MACRO_H = 60
 local ROW_GAP = 4
 local ROW_PITCH = ROW_H + ROW_GAP
 local PREVIEW_SIZE = 42
@@ -143,7 +140,7 @@ local Dialog = BR.Options.Helpers.CreateDialog({
 ---@param x? number Left offset, default 0. Pass FIELD_X for a label-less control.
 local function AddControl(layout, holder, x)
     local height = (holder.GetHeight and holder:GetHeight()) or ROW_H
-    local pad = max(0, floor((ROW_H - height) / 2))
+    local pad = math.max(0, math.floor((ROW_H - height) / 2))
     layout:Space(pad)
     if x and x ~= 0 then
         layout:AddRow({ { holder, x } }, 0)
@@ -177,7 +174,7 @@ local function SectionHeader(layout, parent, text)
     sep:SetHeight(1)
     sep:SetPoint("TOPLEFT", 0, -(headerH + 4))
     sep:SetPoint("TOPRIGHT", 0, -(headerH + 4))
-    sep:SetColorTexture(0.4, 0.32, 0.05, 0.55)
+    BR.SetThemeColorTexture(sep, BR.Theme.sectionSeparator)
 
     container:SetSize(CONTENT_W, headerH + 5)
     layout:Add(container, headerH + 5, AFTER_HEADER_GAP)
@@ -837,14 +834,19 @@ local function BuildUseTab(ctx, frame)
         Debounce(spellRow, ValidateCastSpell)
     end)
 
-    local macroInput = Components.TextInput(inputHost, {
-        label = L["CustomBuff.Action.MacroText"],
-        labelWidth = LABEL_W,
-        width = CONTENT_W - FIELD_X,
-        value = ctx.editing and ctx.editing.castMacro or "",
-    })
-    macroInput:SetPoint("LEFT", inputHost, "LEFT", 0, 0)
-    tinsert(ctx.editBoxes, macroInput.editBox)
+    local macroInput = CreateFrame("Frame", nil, inputHost)
+    macroInput:SetSize(CONTENT_W, MACRO_H)
+    macroInput:SetPoint("TOPLEFT", 0, 0)
+    local macroLabel = macroInput:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    macroLabel:SetPoint("TOPLEFT", 0, -6)
+    macroLabel:SetWidth(LABEL_W)
+    macroLabel:SetJustifyH("LEFT")
+    macroLabel:SetText(L["CustomBuff.Action.MacroText"])
+    local macroArea = Components.TextArea(macroInput, { width = CONTENT_W - FIELD_X, height = MACRO_H })
+    macroArea:SetPoint("TOPLEFT", FIELD_X, 0)
+    macroArea:SetText(ctx.editing and ctx.editing.castMacro or "")
+    macroInput.editBox = macroArea.editBox
+    tinsert(ctx.editBoxes, macroArea.editBox)
 
     ctx.w.castSpell = spellEditBox
     ctx.w.castMacro = macroInput.editBox
@@ -945,7 +947,7 @@ local function BuildUseTab(ctx, frame)
 
     local function UpdateUseTabHeight()
         local hint = hints[draft.action]
-        local slotH = (draft.action == "spell" or draft.action == "macro") and ROW_H or 0
+        local slotH = draft.action == "macro" and MACRO_H or draft.action == "spell" and ROW_H or 0
         local hintH = ceil(hint:GetStringHeight())
         hint:ClearAllPoints()
         hint:SetPoint("TOPLEFT", clickBlock, "TOPLEFT", FIELD_X, -(slotH + ROW_GAP))
@@ -1187,12 +1189,12 @@ local function Show(existingKey, refreshPanelCallback)
     headerLine:SetHeight(1)
     headerLine:SetPoint("BOTTOMLEFT", 0, 0)
     headerLine:SetPoint("BOTTOMRIGHT", 0, 0)
-    headerLine:SetColorTexture(unpack(BR.Colors.Border))
+    BR.SetThemeColorTexture(headerLine, BR.Colors.Border)
 
     local preview = CreateFrame("Frame", nil, header, "BackdropTemplate")
     preview:SetSize(PREVIEW_SIZE, PREVIEW_SIZE)
     preview:SetPoint("LEFT", MARGIN - 2, 0)
-    preview:SetBackdrop({
+    BR.SetThemeBackdrop(preview, {
         bgFile = "Interface\\Buttons\\WHITE8x8",
         edgeFile = "Interface\\Buttons\\WHITE8x8",
         edgeSize = 1,

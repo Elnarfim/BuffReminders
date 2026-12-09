@@ -8,6 +8,7 @@ local BR = ns
 
 ---@alias IconStyle "modern"|"blizzard"
 ---@alias SubIconReveal "hover"|"always"
+---@alias IconDisplayMode "icon_only"|"sub_icons"|"expanded"
 
 ---@class DefaultSettings
 ---@field iconSize number
@@ -17,7 +18,7 @@ local BR = ns
 ---@field captionTextSize number Screen pixels
 ---@field iconAlpha number
 ---@field textAlpha number
----@field textColor number[]
+---@field textColor RGBA
 ---@field spacing number
 ---@field iconZoom number
 ---@field borderSize number
@@ -31,7 +32,7 @@ local BR = ns
 ---@field countdownStyle CountdownStyle Global only
 ---@field roundMinutesUp boolean Global only. false rounds the minutes of a countdown down
 ---@field glowType number
----@field glowColor? number[]
+---@field glowColor? RGBA
 ---@field glowSize number
 ---@field glowPixelLines? number
 ---@field glowPixelFrequency? number
@@ -46,7 +47,7 @@ local BR = ns
 ---@field glowXOffset? number
 ---@field glowYOffset? number
 ---@field missingGlowType? number
----@field missingGlowColor? number[]
+---@field missingGlowColor? RGBA
 ---@field missingGlowSize? number
 ---@field missingGlowPixelLines? number
 ---@field missingGlowPixelFrequency? number
@@ -93,7 +94,9 @@ local BR = ns
 ---@field shamanImbues? table<string, table<string, boolean>> Talent group row -> the imbue that the click casts, at
 ---most one (WoW Forever)
 ---@field placeAtPlayer? boolean
----@field consumableDisplayMode? "icon_only"|"sub_icons"|"expanded"
+---@field foodMacroBefore string Macro lines that run before a click eats the food
+---@field foodMacroAfter string Macro lines that run after a click eats the food
+---@field consumableDisplayMode IconDisplayMode
 ---@field consumableBadgeOnSubIcons? boolean
 ---@field clickable? boolean
 ---@field clickableHighlight? boolean
@@ -101,12 +104,13 @@ local BR = ns
 ---@field tooltipModifier? "SHIFT"|"CTRL"|"ALT" Key that hover tooltips wait for. nil: no key
 ---@field rightClickMenu? boolean false: the right click does the left-click action
 ---@field subIconReveal? SubIconReveal
----@field subIconSide? IconSide
+---@field subIconSide IconSide
 ---@field itemTextSize? number Screen pixels
 ---@field hideConsumableLabels? boolean
 ---@field hideLegacyConsumables? boolean
 ---@field preferReusableRunes? boolean
----@field petDisplayMode? "generic"|"expanded"
+---@field ignoredConsumableItems? table<number, true> Item ID -> true. The bag scan skips the item
+---@field petDisplayMode IconDisplayMode
 ---@field petLabels? boolean
 ---@field petLabelSize? number Screen pixels
 ---@field petSpecIconOnHover? boolean
@@ -129,6 +133,7 @@ local BR = ns
 ---@field righteousFuryShow? "tank"|"always"
 ---@field battleShoutWithoutRage? BattleShoutWithoutRage
 ---@field battleShoutSeconds number Seconds before the end of Battle Shout when its reminder warns
+---@field sleepingBagSeconds? number Seconds before the end of Well-Rested when the sleeping bag reminder warns
 ---@field mageArmors? table<string, table<string, boolean>> Content row -> the armor that the icon shows and the click
 ---casts, at most one (WoW Forever)
 ---@field textPositions? table<TextItem, {zone: TextZone?, offsetX: number?, offsetY: number?}>
@@ -144,7 +149,7 @@ local BR = ns
 ---@field missingTextSize? number
 ---@field iconAlpha? number
 ---@field textAlpha? number
----@field textColor? number[]
+---@field textColor? RGBA
 ---@field spacing? number
 ---@field layoutDirection? string Growth direction of a split frame. nil follows defaults.growDirection
 ---@field iconZoom? number
@@ -159,7 +164,7 @@ local BR = ns
 ---@field useCustomInteraction? boolean clickable, clickableHighlight and showDescriptionTooltips follow defaults while
 ---false
 ---@field glowType? number
----@field glowColor? number[]
+---@field glowColor? RGBA
 ---@field glowSize? number
 ---@field glowPixelLines? number
 ---@field glowPixelFrequency? number
@@ -174,7 +179,7 @@ local BR = ns
 ---@field glowXOffset? number
 ---@field glowYOffset? number
 ---@field missingGlowType? number
----@field missingGlowColor? number[]
+---@field missingGlowColor? RGBA
 ---@field missingGlowSize? number
 ---@field missingGlowPixelLines? number
 ---@field missingGlowPixelFrequency? number
@@ -259,11 +264,9 @@ local BR = ns
 ---@field iconMask? MaskTexture
 ---@field subLabel? FontString
 ---@field itemCooldown? Cooldown
----@field _br_pickUnit? string
----@field _br_pickGUID? string
----@field _br_pickSpell? number
 ---@field _br_rowItems? table[]
 ---@field _br_rowStart? number
+---@field _br_rowKind? RowKind
 ---@field _br_rowDirty? boolean
 ---@field _br_rowCount? number
 ---@field _br_rowHasChoices? boolean
@@ -284,8 +287,6 @@ local DEFAULT_BORDER_SIZE = BR.DEFAULT_BORDER_SIZE
 local DEFAULT_ICON_ZOOM = BR.DEFAULT_ICON_ZOOM
 local TEXCOORD_INSET = BR.TEXCOORD_INSET
 local GetAspectCropInsets = BR.GetAspectCropInsets
-
-local PlaySoundFile = PlaySoundFile
 
 local DisplayFonts = BR.DisplayFonts
 local Pixels = BR.Pixels
@@ -442,8 +443,6 @@ BR.CATEGORY_LABELS = {
     loadout = L["Category.Loadout"],
 }
 
-BR.CATEGORIES = CATEGORIES
-
 -- The options UI and the movers list only these. Frames, defaults and state keep every category.
 BR.AVAILABLE_CATEGORIES = {}
 for _, category in ipairs(CATEGORIES) do
@@ -528,7 +527,7 @@ local function BuildCategorySettings(category)
             spacing = globalDefaults.spacing or defaults.defaults.spacing,
             iconZoom = globalDefaults.iconZoom or 0,
             borderSize = globalDefaults.borderSize or 2,
-            growDirection = globalDefaults.growDirection or "CENTER",
+            growDirection = globalDefaults.growDirection,
             showBuffReminder = false, -- Main decides per frame, from the category of the buff
         }
     end
@@ -570,7 +569,7 @@ local function BuildCategorySettings(category)
     end
     -- The direction inherits on its own: nil follows the Defaults page, whatever the
     -- appearance override says.
-    result.growDirection = (catSettings and catSettings.layoutDirection) or globalDefaults.growDirection or "CENTER"
+    result.growDirection = (catSettings and catSettings.layoutDirection) or globalDefaults.growDirection
 
     -- Only the raid category shows the BUFF! text, with its own toggle and no inheritance.
     if category == "raid" then
@@ -835,7 +834,7 @@ end
 ---@param frame BuffFrame
 ---@param overlayText? string
 ---@param shouldGlow? boolean
----@param cachedGlow? {typeIndex: number, color: number[], size: number}
+---@param cachedGlow? {typeIndex: number, color: RGBA, size: number}
 ---@return boolean visible Always true, so anyVisible can chain the result
 local function ShowTextFrame(frame, overlayText, shouldGlow, cachedGlow)
     frame.stackCount:Hide()
@@ -940,11 +939,8 @@ local function CreateCategoryFrame(category)
     local db = BR.profile
     local catSettings = db.categorySettings and db.categorySettings[category] or defaults.categorySettings[category]
     local pos = catSettings.position or defaults.categorySettings[category].position
-    local direction = catSettings.layoutDirection
-        or (db.defaults and db.defaults.growDirection)
-        or defaults.defaults.growDirection
-        or "CENTER"
-    local anchor = DIRECTION_ANCHORS[direction] or "CENTER"
+    local direction = GetCategorySettings(category).growDirection
+    local anchor = DIRECTION_ANCHORS[direction]
 
     local frame = CreateFrame("Frame", "BuffReminders_Category_" .. category, UIParent) --[[@as CategoryFrame]]
     frame:SetSize(200, 50)
@@ -1028,7 +1024,7 @@ function BLIZZARD_ICON_ART.AnchorCooldown(cd, region, artFrame)
 end
 
 ---Give an item cooldown the look of an action-bar cooldown while the frame art shows:
----no edge and no bling. Safe to call every render pass.
+---no bling. Safe to call every render pass.
 ---@param cd table The Cooldown frame
 ---@param artFrame table The frame that holds the art
 function BLIZZARD_ICON_ART.StyleItemCooldown(cd, artFrame)
@@ -1037,7 +1033,7 @@ function BLIZZARD_ICON_ART.StyleItemCooldown(cd, artFrame)
         return
     end
     cd._br_actionLook = actionLook
-    cd:SetDrawEdge(not actionLook)
+    cd:SetDrawEdge(false)
     cd:SetDrawBling(not actionLook)
 end
 
@@ -1521,7 +1517,7 @@ local function PositionMainContainer(mainFrameBuffs)
         end
         lastMainSignature = sig
 
-        local direction = GetCategorySettings("main").growDirection or "CENTER"
+        local direction = GetCategorySettings("main").growDirection
         local isVertical = direction == "UP" or direction == "DOWN"
 
         local widths = {}
@@ -1564,7 +1560,7 @@ local function PositionMainContainer(mainFrameBuffs)
         end
 
         -- The growth direction anchor keeps the first icon at the anchor position.
-        local anchor = DIRECTION_ANCHORS[direction] or "CENTER"
+        local anchor = DIRECTION_ANCHORS[direction]
         local pos = (db.categorySettings and db.categorySettings.main and db.categorySettings.main.position)
             or db.position
             or { point = "CENTER", x = 0, y = 0 }
@@ -1599,8 +1595,8 @@ local function PositionSplitCategory(category, frames)
         lastSplitSignatures[category] = sig
 
         local catSettings = GetCategorySettings(category)
-        local direction = catSettings.growDirection or "CENTER"
-        local anchor = DIRECTION_ANCHORS[direction] or "CENTER"
+        local direction = catSettings.growDirection
+        local anchor = DIRECTION_ANCHORS[direction]
         local pos = catSettings.position or { point = "CENTER", x = 0, y = 0 }
         local iconSize = Pixels.Snap(catSettings.iconSize or 64, catFrame)
         local iconWidth = Pixels.Snap(GetEffectiveWidth(catSettings.iconWidth, catSettings.iconSize or 64), catFrame)
@@ -2012,6 +2008,7 @@ local function ApplyCountdown(frame, endTime, duration)
     if not widget then
         widget = CreateFrame("Cooldown", nil, frame, "CooldownFrameTemplate") --[[@as Cooldown]]
         widget:SetDrawBling(false)
+        widget:SetDrawEdge(false)
         -- Shows the number whatever the cooldown-number setting of the client says.
         widget:SetHideCountdownNumbers(false)
         widget.noCooldownCount = true
@@ -2031,9 +2028,7 @@ local function ApplyCountdown(frame, endTime, duration)
     end
     frame.countdownTextHost:SetFrameLevel(widget:GetFrameLevel() + 2)
     BLIZZARD_ICON_ART.AnchorCooldown(widget, frame.icon, frame)
-    -- The edge draws even without the swipe.
     widget:SetDrawSwipe(duration ~= nil)
-    widget:SetDrawEdge(duration ~= nil)
     duration = duration or max(endTime - GetTime(), 0)
     widget:SetCooldown(endTime - duration, duration)
 end
@@ -2216,7 +2211,7 @@ local function RenderVisibleEntry(frame, entry)
             local items = GetCachedItems(frame)
             -- The icon must show the item the click uses. The bag sort puts the item
             -- behind the running aura first, so the icon and the aura agree when the
-            -- player carries it. With no bag item, entry.dynamicIcon shows the aura.
+            -- player carries it. With no bag item, entry.dynamicIcon shows the running consumable.
             local item = items and items[1] or nil
             ApplyItemCooldown(frame, item)
             if item then
@@ -2274,6 +2269,42 @@ local function RenderVisibleEntry(frame, entry)
     return true
 end
 
+---Draw plain sub-icon frames on a frame in test mode, which has no secure buttons.
+---@param frame BuffFrame
+---@param first number Index of the first extra frame to use
+---@param count number
+---@param fill fun(extra: BuffFrame, index: number) Sets the art of sub-icon index (1..count)
+local function ShowTestSubIcons(frame, first, count, fill)
+    local size, spacing = BR.SubIcons.Metrics(ArtSize(frame))
+    size, spacing = Pixels.Snap(size, frame), Pixels.Snap(spacing, frame)
+    local side = BR.profile.defaults.subIconSide
+    local width, height = frame:GetWidth(), frame:GetHeight()
+    local hostInset = frame._br_borderInset or 0
+    for i = 1, count do
+        local extra = GetOrCreateExtraFrame(frame, first + i - 1)
+        extra._br_subIcon = true
+        extra:SetParent(frame)
+        extra:SetSize(size, size)
+        fill(extra, i)
+        SetExpirationGlow(extra, false)
+        extra:SetFrameLevel(frame:GetFrameLevel() + 4)
+        local x, y = BR.SubIcons.Position(
+            i - 1,
+            count,
+            side,
+            hostInset,
+            hostInset,
+            width - 2 * hostInset,
+            height - 2 * hostInset,
+            size,
+            spacing
+        )
+        extra:ClearAllPoints()
+        extra:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", Pixels.Round(x, frame), Pixels.Round(y, frame))
+        extra:Show()
+    end
+end
+
 ---Apply consumable display mode (sub-icons or expanded extra frames) to a consumable frame.
 ---@param frame BuffFrame
 ---@param entry ReminderEntry
@@ -2306,46 +2337,19 @@ local function ApplyConsumableDisplayMode(frame, entry, frameList, parentFrame)
 
     if displayMode == "sub_icons" then
         if testMode and items and #items > 1 then
-            -- Test mode draws plain sub-icon frames, without secure buttons.
-            local iconSize = ArtSize(frame)
-            local size, spacing = BR.SubIcons.Metrics(iconSize)
-            size, spacing = Pixels.Snap(size, frame), Pixels.Snap(spacing, frame)
-            local side = (BR.profile.defaults or {}).subIconSide or "BOTTOM"
-            local width, height = frame:GetWidth(), frame:GetHeight()
-            local hostInset = frame._br_borderInset or 0
             local cFontSize = BR.SecureButtons.ComputeConsumableFontSize("stackCount")
-            for i = 2, #items do
-                local extra = GetOrCreateExtraFrame(frame, i - 1)
-                extra._br_subIcon = true
-                extra:SetParent(frame)
-                extra:SetSize(size, size)
-                extra.icon:SetTexture(items[i].icon)
+            ShowTestSubIcons(frame, 1, #items - 1, function(extra, i)
+                local item = items[i + 1]
+                extra.icon:SetTexture(item.icon)
                 ApplyFont(extra.stackCount, cFontSize)
-                extra.stackCount:SetText(BR.SecureButtons.FormatStackCount(items[i]))
-                ApplyItemCooldown(extra, items[i])
+                extra.stackCount:SetText(BR.SecureButtons.FormatStackCount(item))
+                ApplyItemCooldown(extra, item)
                 extra.stackCount:Show()
                 extra.count:Hide()
-                SetExpirationGlow(extra, false)
-                extra:SetFrameLevel(frame:GetFrameLevel() + 4)
-
-                local x, y = BR.SubIcons.Position(
-                    i - 2,
-                    #items - 1,
-                    side,
-                    hostInset,
-                    hostInset,
-                    width - 2 * hostInset,
-                    height - 2 * hostInset,
-                    size,
-                    spacing
-                )
-                extra:ClearAllPoints()
-                extra:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", Pixels.Round(x, frame), Pixels.Round(y, frame))
-                extra:Show()
-            end
+            end)
         elseif not testMode then
             -- The main icon shows the first item.
-            BR.SecureButtons.SetItemRow(frame, items, 2)
+            BR.SecureButtons.SetItemRow(frame, items, 2, "item")
         end
     else
         BR.SecureButtons.SetItemRow(frame, nil)
@@ -2473,6 +2477,7 @@ end
 
 local function SetupPetExtraFrame(frame, index, action, entry, cachedGlow, frameList)
     local extra = GetOrCreateExtraFrame(frame, index)
+    extra._br_subIcon = nil
     extra:SetParent(frame:GetParent())
     extra:SetSize(frame:GetWidth(), frame:GetHeight())
     extra.icon:SetTexture(action.icon)
@@ -2488,7 +2493,7 @@ local function SetupPetExtraFrame(frame, index, action, entry, cachedGlow, frame
     end
 end
 
----Apply pet display mode to a frame: expand into extra frames or restore generic icon.
+---Apply pet display mode to a frame: one icon with sub-icons, extra frames, or one generic icon.
 ---@param frame BuffFrame
 ---@param entry ReminderEntry
 ---@param frameList? table[] List to append extra frames to (for positioning)
@@ -2496,6 +2501,7 @@ local function ApplyPetDisplayMode(frame, entry, frameList)
     if not entry.petActions or #entry.petActions == 0 or not frame:IsShown() then
         frame._br_pet_action = nil
         UpdatePetLabels(frame, nil)
+        BR.SecureButtons.SetItemRow(frame, nil)
         return
     end
 
@@ -2507,7 +2513,7 @@ local function ApplyPetDisplayMode(frame, entry, frameList)
         end
     end
 
-    local petMode = (BR.profile.defaults or {}).petDisplayMode or "generic"
+    local petMode = BR.profile.defaults.petDisplayMode
 
     if petMode == "expanded" then
         local first = entry.petActions[1]
@@ -2538,6 +2544,18 @@ local function ApplyPetDisplayMode(frame, entry, frameList)
             extraIndex = extraIndex + 1
             SetupPetExtraFrame(frame, extraIndex, action, entry, cachedGlow, frameList)
         end
+    end
+
+    local choices = petMode == "sub_icons" and entry.petActions.choices
+    if not testMode then
+        BR.SecureButtons.SetItemRow(frame, choices, 1, "pet")
+    elseif choices and #choices > 0 then
+        ShowTestSubIcons(frame, extraIndex + 1, #choices, function(extra, i)
+            extra.icon:SetTexture(choices[i].icon)
+            extra.count:Hide()
+            extra.stackCount:Hide()
+            extra._br_pet_action = nil
+        end)
     end
 end
 
@@ -2579,9 +2597,8 @@ local SNOOZE_CATEGORY_LABELS = {
 }
 
 ---Open the right-click menu of a reminder. Out of combat only.
----@param owner table The frame that the menu opens at
 ---@param frame BuffFrame The buff frame, or one of its extra frames
-function BR.Display.OpenReminderMenu(owner, frame)
+function BR.Display.OpenReminderMenu(frame)
     if InCombatLockdown() then
         return
     end
@@ -2592,24 +2609,35 @@ function BR.Display.OpenReminderMenu(owner, frame)
     local key = groupId or host.key
     local name = group and group.displayName or host.displayName or key
     local categoryLabel = SNOOZE_CATEGORY_LABELS[category] or category
-    MenuUtil.CreateContextMenu(owner, function(_, root)
-        root:CreateButton(format(L["Menu.Snooze"], name), function()
-            BR.Snooze("reminder", key, name)
-        end)
-        root:CreateButton(format(L["Menu.Snooze"], categoryLabel), function()
-            BR.Snooze("category", category, categoryLabel)
-        end)
-        root:CreateButton(L["Menu.SnoozeAll"], function()
-            BR.Snooze("all", nil, L["Menu.AllReminders"])
-        end)
-        root:CreateDivider()
-        local unsnooze = root:CreateButton(L["Menu.UnsnoozeAll"], ClearSnoozes)
-        unsnooze:SetEnabled(BR.Reminders.CountSnoozes() > 0)
-        root:CreateDivider()
-        root:CreateButton(L["Menu.Settings"], function()
-            BR.Options.OpenReminderSettings(host.buffDef, category)
-        end)
-    end)
+    BR.Components.OpenContextMenu({
+        {
+            label = format(L["Menu.Snooze"], name),
+            onClick = function()
+                BR.Snooze("reminder", key, name)
+            end,
+        },
+        {
+            label = format(L["Menu.Snooze"], categoryLabel),
+            onClick = function()
+                BR.Snooze("category", category, categoryLabel)
+            end,
+        },
+        {
+            label = L["Menu.SnoozeAll"],
+            onClick = function()
+                BR.Snooze("all", nil, L["Menu.AllReminders"])
+            end,
+        },
+        "divider",
+        { label = L["Menu.UnsnoozeAll"], onClick = ClearSnoozes, disabled = BR.Reminders.CountSnoozes() == 0 },
+        "divider",
+        {
+            label = L["Menu.Settings"],
+            onClick = function()
+                BR.Options.OpenReminderSettings(host.buffDef, category)
+            end,
+        },
+    })
 end
 
 -- Play the sound of a buff when its icon first appears.
@@ -2776,7 +2804,7 @@ do
 
             -- Only UpdateActionButtons wires the click overlays of the expanded extra frames.
             if not groupOnly and not InCombatLockdown() then
-                local displayMode = (BR.profile.defaults or {}).consumableDisplayMode
+                local displayMode = BR.profile.defaults.consumableDisplayMode
                 local resolveConsumables = displayMode == "expanded"
                 -- The bag event that starts a meal resolves before the refresh, and the end of a meal fires none.
                 local consumables = visibleByCategory.consumable
@@ -2802,6 +2830,7 @@ do
                 BR.SecureButtons.UpdateActionButtons("raid")
                 BR.SecureButtons.UpdateActionButtons("presence")
                 BR.SecureButtons.UpdateActionButtons("targeted")
+                BR.SecureButtons.RefreshHoverTip()
             end
         end
     end
@@ -2845,7 +2874,7 @@ local function WireLoadoutFrameClick(frame)
         local db = BR.profile
         if button == "RightButton" and db.defaults.rightClickMenu ~= false then
             if BR.Config.GetCategorySetting("loadout", "clickable") == true then
-                BR.Display.OpenReminderMenu(self, self)
+                BR.Display.OpenReminderMenu(self)
             end
             return
         end
@@ -2875,8 +2904,8 @@ local function InitializeFrames()
     local pos = (db.categorySettings and db.categorySettings.main and db.categorySettings.main.position)
         or db.position
         or { point = "CENTER", x = 0, y = 0 }
-    local initDirection = (db.defaults and db.defaults.growDirection) or "CENTER"
-    local anchor = DIRECTION_ANCHORS[initDirection] or "CENTER"
+    local initDirection = GetCategorySettings("main").growDirection
+    local anchor = DIRECTION_ANCHORS[initDirection]
     local extFrame, extPoint = ResolveAnchorParent("main")
     if extFrame then
         local extAnchor = EXT_DIRECTION_ANCHORS[extPoint] and EXT_DIRECTION_ANCHORS[extPoint][initDirection] or anchor
@@ -3494,6 +3523,8 @@ eventHandlers.PLAYER_ENTERING_WORLD = function()
     -- the repair macro waits for the zone to settle.
     lastRepairMountUsable = nil
     C_Timer.After(1, RefreshRepairAction)
+    -- The client can still move frames and load spells and items after the loading screen.
+    C_Timer.After(1, BR.SecureButtons.RefreshOverlaySpells)
     C_Timer.After(1.5, BR.Icons.PreFillIconCaches)
 end
 
@@ -3599,6 +3630,7 @@ local function OnPixelGridChanged()
     pixelGridPending = true
     C_Timer.After(0.2, function()
         pixelGridPending = false
+        CallbackRegistry:TriggerEvent("PixelGridChanged")
         CallbackRegistry:TriggerEvent("VisualsRefresh")
     end)
 end

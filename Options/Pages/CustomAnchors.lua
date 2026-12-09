@@ -20,9 +20,6 @@ local COMPONENT_GAP = BR.Options.Constants.COMPONENT_GAP
 local COL_PADDING = BR.Options.Constants.COL_PADDING
 local PAGE_TOP_PADDING = BR.Options.Constants.PAGE_TOP_PADDING
 
-local strtrim = strtrim
-local wipe = wipe
-
 ---Every rebuild sets the frame height and calls onResize, so the page can resize its scroll content.
 local function BuildTab(frame, contentWidth, onResize)
     local layout = Components.VerticalLayout(frame, { x = COL_PADDING, y = PAGE_TOP_PADDING })
@@ -162,5 +159,3 @@ end
 BR.Options.CustomAnchors = {
     BuildTab = BuildTab,
 }
-
-BR.Options.WhatsNew.Register({ cohort = "6.5.1", pageId = "layout" })

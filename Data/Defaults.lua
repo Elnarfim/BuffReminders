@@ -12,7 +12,7 @@ local Spec = BR.Spec
 
 ---@alias BuffTrackingMode "all"|"my_buffs"|"personal"|"self_only"|"smart"
 
----@class ExternalsSettings
+---@class TrackerSettings
 ---@field useCustomAppearance boolean False = the appearance keys inherit from the global `defaults`
 ---@field position CategoryPosition
 ---@field anchorFrame? string Frame name; nil = screen placement, as for the categories
@@ -33,9 +33,47 @@ local Spec = BR.Spec
 ---@field casterNameOffsetX number
 ---@field casterNameOffsetY number
 ---@field entries table<string, true> Tracked keys. Empty = the display is off
+---@field custom table<string, TrackerCustomEntry> The player's own entries, keyed like the curated ones
+---@field sounds? table<string, string> Per-entry sound override: nil inherits `sound`. Absent in a scope without sounds
+
+---@class ExternalsSettings: TrackerSettings
 ---@field sound? string nil = no sound. BR.Sounds owns the value format
----@field sounds table<string, string> Per-entry override: nil inherits `sound`
----@field custom table<string, ExternalCustomEntry> The player's own entries, keyed like the curated ones
+---@field sounds table<string, string>
+
+---The defaults of one aura tracker scope.
+---@param y number Vertical offset from the screen center
+---@param extra? table Keys only this scope has
+---@return table
+local function NewTrackerDefaults(y, extra)
+    local settings = {
+        -- Countdown size and direction have no `defaults` counterpart, so they
+        -- always come from this table, even while the appearance inherits.
+        useCustomAppearance = false,
+        position = { point = "CENTER", x = 0, y = y },
+        iconSize = 40,
+        iconZoom = 0,
+        borderSize = 2,
+        iconAlpha = 1,
+        spacing = 4,
+        durationSize = 16,
+        showSwipe = true,
+        growDirection = "RIGHT",
+        -- The game draws the tooltip, so it names the aura the addon cannot read.
+        -- Off by default, so the icons do not catch the mouse.
+        showTooltips = false,
+        showCasterName = false,
+        casterNameSize = 12,
+        casterNamePosition = "BOTTOM",
+        casterNameOffsetX = 0,
+        casterNameOffsetY = 0,
+        entries = {},
+        custom = {},
+    }
+    for key, value in pairs(extra or {}) do
+        settings[key] = value
+    end
+    return settings
+end
 
 ---@class BRProfile
 ---@field dbVersion? integer
@@ -52,13 +90,14 @@ local Spec = BR.Spec
 ---@field levelingMode BuffTrackingMode|"default"
 ---@field hideAllInVehicle boolean
 ---@field hideWhileMounted boolean
+---@field hideOnTaxi boolean
 ---@field hideInLegacyInstances boolean
 ---@field hideWhileLeveling boolean
 ---@field showMissingCountOnly boolean
 ---@field petPassiveOnlyInCombat boolean
 ---@field bronzeHideInCombat boolean
 ---@field druidIgnoreTravelForm boolean
----@field optionsPanelZoom number Percent
+---@field optionsPanelZoom? number Percent. nil: the default for the screen height
 ---@field showLoginMessages boolean
 ---@field requestBuffInChat boolean
 ---@field chatRequestCooldown boolean
@@ -67,6 +106,7 @@ local Spec = BR.Spec
 ---@field roguePoisonPreferences table
 ---@field minimap table
 ---@field externals ExternalsSettings
+---@field combatBuffs TrackerSettings
 ---@field defaults DefaultSettings
 ---@field categoryVisibility CategoryVisibility
 ---@field categorySettings AllCategorySettings
@@ -74,7 +114,8 @@ local Spec = BR.Spec
 ---@field buffSounds? table<string, string>
 ---@field readyCheckOnlyOverrides? table<string, boolean>
 ---@field groupCast? table<string, boolean> Buff key -> cast the group rank that uses a reagent
----@field rememberedConsumables? table<number, table<string, number>> Spec ID -> category -> spell ID
+---@field rememberedConsumables? table<number, table<string, number>> Memory key -> category -> spell ID
+---@field rememberedPets? table<number, number> Memory key -> summon spell of the last pet out
 ---@field customAnchorFrames? string[]
 ---@field position? CategoryPosition
 
@@ -87,22 +128,21 @@ BR.defaults = {
     hideWhileResting = false,
     hideInCombat = false,
     hideExpiringInCombat = true,
-    buffTrackingMode = "all",
+    buffTrackingMode = BR.ByClient({ retail = "all", forever = "smart" }),
     -- Per-context tracking overrides: each is a tracking mode, or "default" for
     -- no override. When several apply at once, the most restrictive mode wins.
-    -- Forever players level in open-world groups, so buffs on group mates matter there.
-    outsideInstancesMode = BR.ByClient({ retail = "self_only", forever = "my_buffs" }),
+    outsideInstancesMode = BR.ByClient({ retail = "self_only", forever = "default" }),
     combatMode = "default",
     levelingMode = BR.ByClient({ retail = "my_buffs", forever = "default" }),
     hideAllInVehicle = false,
     hideWhileMounted = false,
+    hideOnTaxi = true,
     hideInLegacyInstances = true,
     hideWhileLeveling = false,
     showMissingCountOnly = false,
     petPassiveOnlyInCombat = false,
     bronzeHideInCombat = false,
     druidIgnoreTravelForm = true, -- hide the wrong form reminder in travel form or on a mount
-    optionsPanelZoom = 100, -- percent
     showLoginMessages = true,
     requestBuffInChat = true,
     chatRequestCooldown = true,
@@ -129,33 +169,11 @@ BR.defaults = {
 
     -- Externals: a display of present auras, the inverse of the reminder pipeline. The
     -- game renders it through an AuraContainer, so it shows auras that the addon cannot read.
-    externals = {
-        -- Countdown size and direction have no `defaults` counterpart, so they
-        -- always come from this table, even while the appearance inherits.
-        useCustomAppearance = false,
-        position = { point = "CENTER", x = 0, y = -180 },
-        iconSize = 40,
-        iconZoom = 0,
-        borderSize = 2,
-        iconAlpha = 1,
-        spacing = 4,
-        durationSize = 16,
-        showSwipe = true,
-        growDirection = "RIGHT",
-        -- The game draws the tooltip, so it names the aura the addon cannot read.
-        -- Off by default, so the icons do not catch the mouse.
-        showTooltips = false,
-        showCasterName = false,
-        casterNameSize = 12,
-        casterNamePosition = "BOTTOM",
-        casterNameOffsetX = 0,
-        casterNameOffsetY = 0,
-        entries = {},
-        -- The engine plays the sound when the aura lands, because no Lua code can
-        -- see that happen. The no-sound sentinel in `sounds` silences one entry.
-        sounds = {},
-        custom = {},
-    },
+    -- The engine plays the sound when the aura lands, because no Lua code can see that
+    -- happen. The no-sound sentinel in `sounds` silences one entry.
+    externals = NewTrackerDefaults(-180, { sounds = {} }),
+
+    combatBuffs = NewTrackerDefaults(-240),
 
     -- Global defaults. A category inherits them unless it overrides them.
     ---@type DefaultSettings
@@ -232,8 +250,11 @@ BR.defaults = {
         subIconSide = "BOTTOM",
         hideLegacyConsumables = true,
         preferReusableRunes = false,
+        ignoredConsumableItems = {},
         placeAtPlayer = true,
-        petDisplayMode = "generic", -- "generic" or "expanded"
+        foodMacroBefore = "",
+        foodMacroAfter = "",
+        petDisplayMode = "sub_icons",
         petLabels = true,
         petLabelSize = 11,
         petSpecIconOnHover = true,
@@ -255,10 +276,10 @@ BR.defaults = {
                 pvp = { felhunter = true },
             },
             forever = {
-                world = { imp = true, voidwalker = true, succubus = true, felhunter = true },
+                world = { imp = true, voidwalker = true, succubus = true, incubus = true, felhunter = true },
                 dungeon = { imp = true, felhunter = true },
-                raid = { imp = true, succubus = true },
-                pvp = { succubus = true, felhunter = true },
+                raid = { imp = true, succubus = true, incubus = true },
+                pvp = { succubus = true, incubus = true, felhunter = true },
             },
         }),
         -- The demon to sacrifice in each talent group (WoW Forever), at most one.
@@ -287,13 +308,13 @@ BR.defaults = {
             forever = {
                 WARRIOR = { "might", "kings", false },
                 ROGUE = { "might", "kings", false },
-                HUNTER = { "kings", "wisdom", false },
+                HUNTER = { "kings", "wisdom", "might" },
                 MAGE = { "wisdom", "kings", false },
                 WARLOCK = { "wisdom", "kings", false },
                 PRIEST = { "wisdom", "kings", false },
-                DRUID = { "wisdom", "kings", false },
-                SHAMAN = { "wisdom", "kings", false },
-                PALADIN = { "wisdom", "kings", false },
+                DRUID = { "wisdom", "kings", "might" },
+                SHAMAN = { "wisdom", "kings", "might" },
+                PALADIN = { "wisdom", "kings", "might" },
             },
         }),
         -- WoW Forever: "self" checks and blesses only the player.
@@ -322,6 +343,7 @@ BR.defaults = {
         -- thornsRequest is absent: nil means off.
         battleShoutWithoutRage = BR.ByClient({ retail = BR.NONE, forever = "combat" }),
         battleShoutSeconds = 15, -- WoW Forever: the Battle Shout reminder warns this many seconds before the end
+        -- sleepingBagSeconds is absent: nil means the expiration settings decide.
         righteousFuryShow = BR.ByClient({ retail = BR.NONE, forever = "tank" }),
         -- The armor that the icon shows and a click casts in each content row (WoW Forever), at most one.
         mageArmors = BR.ByClient({
